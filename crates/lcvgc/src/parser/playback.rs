@@ -9,7 +9,7 @@ use nom::{
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
 use crate::ast::playback::*;
 use crate::ast::TopLevelKeyword;
-use crate::parser::common::{identifier, keyword, parse_u32};
+use crate::parser::common::{identifier, keyword, keyword_prefix, parse_u32};
 
 /// リピート指定の中身をパースする: `repeat N` または `loop`
 /// Parse the contents of a repeat spec: `repeat N` or `loop`
@@ -43,15 +43,15 @@ pub fn parse_play(input: &str) -> IResult<&str, PlayCommand> {
     // `play session_a` は scene 名にならず、`session` の直後で失敗する
     // Try `session NAME` first. This is a prefix match rather than a whole-word
     // match, so `play session_a` is not a scene name; it fails after `session`
-    let (input, target) = if let Ok((rest, _)) =
-        tag::<&str, &str, nom::error::Error<&str>>(PlayTargetKeyword::Session.keyword())(input)
-    {
-        let (rest, _) = space1(rest)?;
-        let (rest, name) = identifier(rest)?;
-        (rest, PlayTarget::Session(name.to_string()))
-    } else {
-        let (rest, name) = identifier(input)?;
-        (rest, PlayTarget::Scene(name.to_string()))
+    let (input, target) = match keyword_prefix::<PlayTargetKeyword>(input) {
+        Ok((rest, PlayTargetKeyword::Session)) => {
+            let (rest, name) = preceded(space1, identifier)(rest)?;
+            (rest, PlayTarget::Session(name.to_string()))
+        }
+        Err(_) => {
+            let (rest, name) = identifier(input)?;
+            (rest, PlayTarget::Scene(name.to_string()))
+        }
     };
 
     let (input, repeat) = match opt(parse_bracket_repeat)(input)? {

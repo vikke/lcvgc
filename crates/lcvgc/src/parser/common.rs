@@ -106,6 +106,37 @@ pub fn keyword<K: Keyword>(input: &str) -> IResult<&str, K> {
     map_opt(identifier, K::from_keyword)(input)
 }
 
+/// 入力の先頭と前方一致するキーワードを読む。複数が一致するときは最も長い綴りを選ぶ。
+///
+/// 語の終わりは確認しないので、`repeatx` は `Repeat` と残り `x` になる。続きの構文の
+/// 失敗位置をキーワードの直後に保ちたい分岐で使う。それ以外では `keyword` を使う。
+///
+/// Reads a keyword that prefixes the input, choosing the longest spelling when
+/// several match.
+///
+/// The end of the word is not checked, so `repeatx` yields `Repeat` with `x`
+/// remaining. Use this for dispatches that must keep the failure position of the
+/// following syntax right after the keyword; use `keyword` otherwise.
+///
+/// # Arguments
+/// * `input` - 入力 / Input
+///
+/// # Returns
+/// 残りの入力とキーワード / The remaining input and the keyword
+///
+/// # Errors
+/// どのキーワードとも一致しない場合、入力の先頭を指す `Err::Error`
+/// `Err::Error` at the start of the input when no keyword matches
+pub fn keyword_prefix<K: Keyword>(input: &str) -> IResult<&str, K> {
+    K::all()
+        .iter()
+        .copied()
+        .filter(|k| input.starts_with(k.keyword()))
+        .max_by_key(|k| k.keyword().len())
+        .map(|k| (&input[k.keyword().len()..], k))
+        .ok_or_else(|| nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Tag)))
+}
+
 /// 予約語でない識別子をパースする
 /// Parse an identifier that is not a reserved keyword.
 pub fn non_reserved_identifier(input: &str) -> IResult<&str, &str> {
@@ -571,6 +602,32 @@ mod tests {
         ] {
             assert!(!is_reserved(word), "{word}");
         }
+    }
+
+    /// 前方一致で読み、残りは消費しない。最長の綴りを選び、不一致なら先頭で失敗する。
+    /// Reads by prefix, leaves the rest, prefers the longest spelling, and fails
+    /// at the start of the input when nothing matches.
+    #[test]
+    fn keyword_prefix_reads_longest_match() {
+        use crate::ast::clip_arpeggio::ArpeggioDirection;
+        use crate::ast::playback::RepeatKeyword;
+
+        assert_eq!(
+            keyword_prefix("repeatx 3"),
+            Ok(("x 3", RepeatKeyword::Repeat))
+        );
+        assert_eq!(
+            keyword_prefix("updown,8"),
+            Ok((",8", ArpeggioDirection::UpDown))
+        );
+        assert_eq!(keyword_prefix("up"), Ok(("", ArpeggioDirection::Up)));
+        assert_eq!(
+            keyword_prefix::<RepeatKeyword>("rep"),
+            Err(nom::Err::Error(nom::error::Error::new(
+                "rep",
+                nom::error::ErrorKind::Tag
+            )))
+        );
     }
 
     #[test]
