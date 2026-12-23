@@ -221,10 +221,12 @@ jobs:
       # ビルドごとの履歴 release `nightly-<short_sha>` を発行する。
       # 同 artifact をそのまま転用するためコンパイルは追加で走らない。
       # 同 sha のリビルド時は既存 release を差し替える。
+      # `--target` が無いと、タグはビルドした commit ではなく main の先頭に付く。
       #
       # Publish a per-build `nightly-<short_sha>` release reusing the same
       # artifacts (no extra compilation). Replaces an existing release for
-      # the same SHA if rebuilt.
+      # the same SHA if rebuilt. Without `--target` the tag would point to the head
+      # of main instead of the commit that was built.
       - name: Publish `nightly-<sha>` Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -237,12 +239,12 @@ jobs:
             "${{ github.sha }}" "${{ github.ref_name }}" "${{ github.run_id }}")
           gh release delete "$tag" --yes --cleanup-tag || true
           gh release create "$tag" release_assets/* \
+            --target "${{ github.sha }}" \
             --title "nightly ${short_sha} (${date_utc})" \
             --notes "$notes"
 
-      # 直近 NIGHTLY_KEEP 件の `nightly-*` だけ残し、それ以外は release と
-      # tag を削除する。`gh release list` は publish 順 (新しい順) を返すが、
-      # 念のため createdAt で並べ直してから先頭 NIGHTLY_KEEP 件をスキップする。
+      # 発行日時が新しい順に NIGHTLY_KEEP 件の `nightly-*` だけ残し、それ以外は
+      # release と tag を削除する。
       #
       # Keep only the most recent NIGHTLY_KEEP `nightly-*` releases.
       - name: Prune old `nightly-*` releases
@@ -251,8 +253,8 @@ jobs:
           NIGHTLY_KEEP: ${{ env.NIGHTLY_KEEP }}
         run: |
           set -euo pipefail
-          gh release list --limit 100 --json tagName,createdAt \
-            --jq "map(select(.tagName | startswith(\"nightly-\"))) | sort_by(.createdAt) | reverse | .[${NIGHTLY_KEEP}:] | .[].tagName" \
+          gh release list --limit 100 --json tagName,publishedAt \
+            | bash scripts/old-nightly-tags.sh "$NIGHTLY_KEEP" \
             | while read -r old_tag; do
                 [ -z "$old_tag" ] && continue
                 echo "Pruning $old_tag"

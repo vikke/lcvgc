@@ -43,6 +43,7 @@ test-scripts: ## scripts/ と .claude/hooks/ のシェルスクリプトのテ�
 	bash scripts/tests/test-check-docs.sh
 	bash scripts/tests/test-claude-hooks.sh
 	bash scripts/tests/test-is-main-head.sh
+	bash scripts/tests/test-old-nightly-tags.sh
 
 ## ── ベンチマーク ────────────────────────────────────
 
