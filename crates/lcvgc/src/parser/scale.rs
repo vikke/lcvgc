@@ -6,6 +6,7 @@ use nom::{
 
 use crate::ast::doc::{ExampleRender, KeywordList, SyntaxDoc};
 use crate::ast::scale::{ScaleDef, ScaleType};
+use crate::ast::TopLevelKeyword;
 use crate::parser::common::{note_name, ws1};
 
 /// スケール種別キーワードをパースする（小文字と `_` からなる語を
@@ -45,7 +46,7 @@ pub fn scale_token(input: &str) -> IResult<&str, ScaleDef> {
 /// スケール定義をパースする: `scale <root>_<type>`
 /// Parse `scale <root>_<type>`.
 pub fn parse_scale(input: &str) -> IResult<&str, ScaleDef> {
-    let (input, _) = tag("scale")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Scale.keyword())(input)?;
     let (input, _) = ws1(input)?;
     scale_token(input)
 }

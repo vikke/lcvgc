@@ -6,6 +6,7 @@ use nom::{
 
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
 use crate::ast::var::VarDef;
+use crate::ast::TopLevelKeyword;
 use crate::parser::common::{non_reserved_identifier, ws};
 
 /// 変数定義をパースする: `var NAME = VALUE`
@@ -13,7 +14,7 @@ use crate::parser::common::{non_reserved_identifier, ws};
 /// Parse `var NAME = VALUE`
 /// VALUE is consumed until the next whitespace or end of input.
 pub fn parse_var(input: &str) -> IResult<&str, VarDef> {
-    let (input, _) = tag("var")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Var.keyword())(input)?;
     let (input, _) = ws(input)?;
     let (input, name) = non_reserved_identifier(input)?;
     let (input, _) = ws(input)?;

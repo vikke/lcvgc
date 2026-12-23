@@ -1,7 +1,9 @@
 use nom::{bytes::complete::tag, character::complete::char, IResult};
 
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
+use crate::ast::playback::RepeatKeyword;
 use crate::ast::session::*;
+use crate::ast::TopLevelKeyword;
 use crate::parser::common::{identifier, parse_u32, ws, ws1};
 
 /// セッションエントリの修飾子をパースする: `[repeat N]` または `[loop]`
@@ -10,15 +12,20 @@ fn session_modifier(input: &str) -> IResult<&str, SessionRepeat> {
     let (input, _) = char('[')(input)?;
     let (input, _) = ws(input)?;
 
-    // Try "repeat N" first, then "loop"
-    if let Ok((input, _)) = tag::<&str, &str, nom::error::Error<&str>>("repeat")(input) {
+    // `repeat N`、`loop` の順に試す。`[repeatx 3]` の失敗位置を `repeat` の直後に
+    // 保つため、語全体ではなく前方一致で見る
+    // Try `repeat N` first, then `loop`. A prefix match, not a whole-word match,
+    // keeps the failure position of `[repeatx 3]` right after `repeat`
+    if let Ok((input, _)) =
+        tag::<&str, &str, nom::error::Error<&str>>(RepeatKeyword::Repeat.keyword())(input)
+    {
         let (input, _) = ws1(input)?;
         let (input, n) = parse_u32(input)?;
         let (input, _) = ws(input)?;
         let (input, _) = char(']')(input)?;
         Ok((input, SessionRepeat::Count(n)))
     } else {
-        let (input, _) = tag("loop")(input)?;
+        let (input, _) = tag(RepeatKeyword::Loop.keyword())(input)?;
         let (input, _) = ws(input)?;
         let (input, _) = char(']')(input)?;
         Ok((input, SessionRepeat::Loop))
@@ -51,7 +58,7 @@ fn session_entry(input: &str) -> IResult<&str, SessionEntry> {
 /// セッション定義をパースする: `session NAME { entries... }`
 /// Parse `session NAME { entries... }`.
 pub fn parse_session(input: &str) -> IResult<&str, SessionDef> {
-    let (input, _) = tag("session")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Session.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, name) = identifier(input)?;
     let (input, _) = ws(input)?;
