@@ -3,7 +3,7 @@ use nom::bytes::complete::tag;
 use nom::character::complete::char;
 use nom::IResult;
 
-use crate::ast::clip_options::ClipOptions;
+use crate::ast::clip_options::{ClipOptionKeyword, ClipOptions, OctaveShiftToken};
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
 use crate::parser::common::{parse_u32, parse_u8, ws, ws1};
 use crate::parser::scale::scale_token;
@@ -14,7 +14,7 @@ use crate::parser::scale::scale_token;
 fn parse_bars_option(input: &str) -> IResult<&str, ClipOptions> {
     let (input, _) = char('[')(input)?;
     let (input, _) = ws(input)?;
-    let (input, _) = tag("bars")(input)?;
+    let (input, _) = tag(ClipOptionKeyword::Bars.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, n) = parse_u32(input)?;
     let (input, _) = ws(input)?;
@@ -34,7 +34,7 @@ fn parse_bars_option(input: &str) -> IResult<&str, ClipOptions> {
 fn parse_time_option(input: &str) -> IResult<&str, ClipOptions> {
     let (input, _) = char('[')(input)?;
     let (input, _) = ws(input)?;
-    let (input, _) = tag("time")(input)?;
+    let (input, _) = tag(ClipOptionKeyword::Time.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, num) = parse_u8(input)?;
     let (input, _) = char('/')(input)?;
@@ -56,7 +56,7 @@ fn parse_time_option(input: &str) -> IResult<&str, ClipOptions> {
 fn parse_scale_option(input: &str) -> IResult<&str, ClipOptions> {
     let (input, _) = char('[')(input)?;
     let (input, _) = ws(input)?;
-    let (input, _) = tag("scale")(input)?;
+    let (input, _) = tag(ClipOptionKeyword::Scale.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, scale) = scale_token(input)?;
     let (input, _) = ws(input)?;
@@ -68,6 +68,22 @@ fn parse_scale_option(input: &str) -> IResult<&str, ClipOptions> {
             ..Default::default()
         },
     ))
+}
+
+/// 先頭のオクターブシフト記号を 1 つ読む。後続の空白は消費しない。
+///
+/// Reads one leading octave-shift symbol. Trailing whitespace is not consumed.
+///
+/// # Arguments
+/// * `input` - 入力 / Input
+///
+/// # Returns
+/// (残り入力, 記号)。先頭が記号でなければ `None`
+/// (remaining input, symbol), or `None` if the input does not start with one
+fn octave_shift_token(input: &str) -> Option<(&str, OctaveShiftToken)> {
+    OctaveShiftToken::ALL
+        .into_iter()
+        .find_map(|token| Some((input.strip_prefix(token.keyword())?, token)))
 }
 
 /// `[>>]` / `[<<]` 形式のオクターブシフト指定をパースする。
@@ -84,18 +100,13 @@ fn parse_octave_shift_option(input: &str) -> IResult<&str, ClipOptions> {
 
     let mut shift: i32 = 0;
     let mut count = 0usize;
-    loop {
-        if let Ok((r, _)) = tag::<_, _, nom::error::Error<&str>>(">>")(input) {
-            shift += 1;
-            input = r;
-        } else if let Ok((r, _)) = tag::<_, _, nom::error::Error<&str>>("<<")(input) {
-            shift -= 1;
-            input = r;
-        } else {
-            break;
-        }
+    while let Some((r, token)) = octave_shift_token(input) {
+        shift += match token {
+            OctaveShiftToken::Up => 1,
+            OctaveShiftToken::Down => -1,
+        };
         count += 1;
-        let (r, _) = ws(input)?;
+        let (r, _) = ws(r)?;
         input = r;
     }
 
