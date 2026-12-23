@@ -222,11 +222,13 @@ jobs:
       # 同 artifact をそのまま転用するためコンパイルは追加で走らない。
       # 同 sha のリビルド時は既存 release を差し替える。
       # `--target` が無いと、タグはビルドした commit ではなく main の先頭に付く。
+      # `--latest=false` が無いと、GitHub の「Latest」の印が `latest` から移る。
       #
       # Publish a per-build `nightly-<short_sha>` release reusing the same
       # artifacts (no extra compilation). Replaces an existing release for
       # the same SHA if rebuilt. Without `--target` the tag would point to the head
-      # of main instead of the commit that was built.
+      # of main instead of the commit that was built. Without `--latest=false`
+      # GitHub would move its "Latest" badge here from the `latest` release.
       - name: Publish `nightly-<sha>` Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -240,6 +242,7 @@ jobs:
           gh release delete "$tag" --yes --cleanup-tag || true
           gh release create "$tag" release_assets/* \
             --target "${{ github.sha }}" \
+            --latest=false \
             --title "nightly ${short_sha} (${date_utc})" \
             --notes "$notes"
 
