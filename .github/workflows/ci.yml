@@ -11,17 +11,19 @@ name: CI
 #                  だった問題への対処。cargo-binstall は asset URL
 #                  (= tag 名 + ファイル名) を見るため、Release ID
 #                  変動の影響を受けない。
-#              (b) ビルドごとに `nightly-<short_sha>` Release を
-#                  別途発行。同 artifact を再利用するためコンパイル
+#                  更新するのは main の先頭の commit のときだけ。並行して
+#                  動いた古い CI や、作業ブランチの CI では更新しない。
+#              (b) ビルドごとに `nightly-<short_sha>` Release を別途発行
+#                  （こちらは全ブランチが対象）。同 artifact を再利用するためコンパイル
 #                  時間は増えない (アップロード時間のみ追加)。
 #              (c) `nightly-*` Release は直近 `${NIGHTLY_KEEP}` 件
 #                  残して、それ以外は tag ごと削除して掃除する。
 #
 # Single workflow combining CI and Release. After tests pass, the release
-# job recreates the `latest` release on every push (so its "released at"
-# timestamp tracks the build time) and additionally publishes a
-# `nightly-<short_sha>` release per build, pruning all but the most
-# recent `${NIGHTLY_KEEP}` nightly releases.
+# job recreates the `latest` release when the pushed commit is the current
+# head of main (so its "released at" timestamp tracks the build time) and
+# additionally publishes a `nightly-<short_sha>` release per build on any
+# branch, pruning all but the most recent `${NIGHTLY_KEEP}` nightly releases.
 
 on:
   push:
@@ -140,11 +142,11 @@ jobs:
 
   # ------------------------------------------------------------------------
   # 全 build-and-test (matrix の全 OS) が pass した上で push (PR ではない) の時だけ走る。
-  # 固定タグ `latest` の Release を毎回再作成 + `nightly-<sha>` Release を
+  # main の先頭なら固定タグ `latest` の Release を再作成 + `nightly-<sha>` Release を
   # 追加発行 + 古い `nightly-*` を直近 NIGHTLY_KEEP 件残して prune する。
   #
   # Runs only on push events after all build-and-test jobs pass. Recreates
-  # the `latest` release, publishes a per-build `nightly-<short_sha>`
+  # the `latest` release if the commit is the head of main, publishes a per-build `nightly-<short_sha>`
   # release, and prunes older nightly releases beyond NIGHTLY_KEEP.
   # ------------------------------------------------------------------------
   release:
@@ -175,7 +177,24 @@ jobs:
           find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp {} release_assets/ \;
           ls -la release_assets/
 
-      # `latest` Release を毎回 **delete → create** で作り直す。
+      # 続けてマージすると CI が並行して動き、古い commit の job が後から終わる
+      # ことがある。そのとき `latest` を古いビルドで上書きしないように、main の
+      # 今の先頭かどうかを、更新の直前に確かめる。
+      #
+      # Runs overlap when merges follow each other, and the job of an older commit
+      # may finish last. Check right before the update that this commit is still the
+      # head of main, so that `latest` never goes back to an older build.
+      - name: Check whether to update `latest`
+        id: latest
+        run: |
+          set -euo pipefail
+          update="$(bash scripts/is-main-head.sh "$GITHUB_REF" "$GITHUB_SHA")"
+          echo "update=$update" >> "$GITHUB_OUTPUT"
+          if [ "$update" != "true" ]; then
+            echo "::notice::main の先頭の commit ではないため、latest を更新しません / not the head of main, latest is left as is"
+          fi
+
+      # `latest` Release を **delete → create** で作り直す。
       # action-gh-release の上書きは created_at を更新しないため、
       # UI 上の "released this N days ago" がビルド時刻と乖離する問題が
       # あった。gh CLI で消してから作り直すことで created_at もタグ
@@ -183,15 +202,16 @@ jobs:
       # cargo-binstall は asset URL (タグ名 + ファイル名) を参照するため、
       # Release ID 変動の影響は受けない。
       #
-      # Recreate the `latest` release every push so its created_at tracks
+      # Recreate the `latest` release so its created_at tracks
       # the build time. Asset URLs (consumed by cargo-binstall) stay stable.
       - name: Recreate `latest` Release
+        if: steps.latest.outputs.update == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           gh release delete latest --yes --cleanup-tag || true
-          notes=$(printf '最新 main / branch の自動 release ビルド。\n\n- commit: %s\n- branch: %s\n- workflow run: %s\n' \
+          notes=$(printf '最新 main の自動 release ビルド。\n\n- commit: %s\n- branch: %s\n- workflow run: %s\n' \
             "${{ github.sha }}" "${{ github.ref_name }}" "${{ github.run_id }}")
           gh release create latest release_assets/* \
             --title "latest (build ${{ github.sha }})" \
