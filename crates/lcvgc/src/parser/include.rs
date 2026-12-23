@@ -2,12 +2,13 @@ use nom::{bytes::complete::tag, IResult};
 
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
 use crate::ast::include::IncludeDef;
+use crate::ast::TopLevelKeyword;
 use crate::parser::common::{path_string, ws};
 
 /// インクルード文をパースする: `include PATH`
 /// Parse `include PATH` (unquoted, reads until end of line)
 pub fn parse_include(input: &str) -> IResult<&str, IncludeDef> {
-    let (input, _) = tag("include")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Include.keyword())(input)?;
     let (input, _) = ws(input)?;
     let (input, path) = path_string(input)?;
     Ok((

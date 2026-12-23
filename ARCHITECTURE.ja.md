@@ -35,6 +35,24 @@ generator … 上記の層から独立。bin/lcvgc-gen が利用（外部フォ�
 5. 外部フォーマット変換（MIDI ファイル取り込み等）は `generator/` に閉じる
    （reader → Score(IR) → emitter の3層）。他層から呼ばない。
 
+## キーワードを追加・変更するとき
+
+DSL のキーワードの綴り・予約語かどうか・説明文は、`ast` の `keyword_enum!`
+（`ast/keyword.rs`）で宣言する enum にだけ書く。parser・補完・文脈判定・予約語の
+判定はすべてこの enum から導く。
+
+- enum は書ける文脈ごとに分かれている（`TopLevelKeyword`、`InstrumentKeyword`、
+  `ClipOptionKeyword` など）。該当する enum に variant を足す。
+- キーワードで分岐する処理は `_ =>` を使わない網羅的な `match` にする。対応漏れが
+  コンパイルエラーになる。`use` のように書く順番が決まっていて分岐しない箇所は対象外で、
+  parser への追加はテストで確かめる。
+- 複数の文脈に出る語は、綴りを1か所だけに書き、他の enum からは
+  `TopLevelKeyword::Tempo.keyword()` のように参照する。
+- enum を新設したら `ast/keyword.rs` の `all_keywords()` に加える。加え忘れると予約語に
+  ならず、コンパイルエラーにもならない。
+- 補完の置き場所は、情報がどちらの環境にあるかで決める。daemon と nvim は実行環境が
+  違うので、include パスの補完は plugin（lcvgc.nvim）が担当し、daemon では行わない。
+
 ## 既知の例外・注意（図と実態の差）
 
 - **`lsp ↔ server` は相互参照（循環）が残っている。** `server` は `lsp::*` を
@@ -52,6 +70,7 @@ generator … 上記の層から独立。bin/lcvgc-gen が利用（外部フォ�
 | 探したいもの | 見る場所 |
 |---|---|
 | 音名/オクターブ/コード種別/MIDIチャンネル | `domain/` |
+| DSL キーワードの綴り・予約語・説明文 | `ast/keyword.rs` と `ast/` の各 `*Keyword` enum |
 | DSL 構文木の定義 | `ast/`（`clip_*.rs` が中心） |
 | テキスト構文の解釈 | `parser/`（ast と 1:1 のファイル構成） |
 | MIDI メッセージ/ノート/CC/ゲート | `midi/` |

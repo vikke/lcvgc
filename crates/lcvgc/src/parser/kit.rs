@@ -7,8 +7,9 @@ use nom::{
 };
 
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
-use crate::ast::kit::{KitDef, KitInstrument, KitInstrumentNote};
+use crate::ast::kit::{KitDef, KitInstrument, KitInstrumentKeyword, KitInstrumentNote, KitKeyword};
 use crate::ast::unresolved::UnresolvedKitInstrumentVarRefs;
+use crate::ast::TopLevelKeyword;
 use crate::domain::channel::MidiChannel;
 #[cfg(test)]
 use crate::domain::pitch::NoteName;
@@ -60,60 +61,63 @@ enum InstrumentProp {
 }
 
 /// カンマ区切りのインストゥルメントプロパティを1つパースする。
-/// channel, gate_normal, gate_staccato は数値または識別子（変数参照）を受け付ける。
+/// note 以外は数値または識別子（変数参照）を受け付ける。
+/// 未知の語の失敗位置は、語とその後の空白を読んだ後になる。
+///
 /// Parse a single comma-separated instrument property.
-/// channel, gate_normal, gate_staccato accept either a numeric value or an identifier (variable reference).
+/// All but note accept either a numeric value or an identifier (variable reference).
+/// An unknown word fails at the position after the word and the following whitespace.
 fn parse_instrument_prop(input: &str) -> IResult<&str, InstrumentProp> {
     let (input, key) = identifier(input)?;
     let (input, _) = ws1(input)?;
-    match key {
-        "channel" => {
+    match KitInstrumentKeyword::from_keyword(key) {
+        Some(KitInstrumentKeyword::Channel) => {
             let (input, v) = parse_u8_or_identifier(input)?;
             match v {
                 Either::Left(n) => Ok((input, InstrumentProp::Channel(n))),
                 Either::Right(r) => Ok((input, InstrumentProp::ChannelRef(r.to_string()))),
             }
         }
-        "note" => {
+        Some(KitInstrumentKeyword::Note) => {
             let (input, v) = parse_instrument_note(input)?;
             Ok((input, InstrumentProp::Note(v)))
         }
-        "gate_normal" => {
+        Some(KitInstrumentKeyword::GateNormal) => {
             let (input, v) = parse_u8_or_identifier(input)?;
             match v {
                 Either::Left(n) => Ok((input, InstrumentProp::GateNormal(n))),
                 Either::Right(r) => Ok((input, InstrumentProp::GateNormalRef(r.to_string()))),
             }
         }
-        "gate_staccato" => {
+        Some(KitInstrumentKeyword::GateStaccato) => {
             let (input, v) = parse_u8_or_identifier(input)?;
             match v {
                 Either::Left(n) => Ok((input, InstrumentProp::GateStaccato(n))),
                 Either::Right(r) => Ok((input, InstrumentProp::GateStaccatoRef(r.to_string()))),
             }
         }
-        "velocity_normal" => {
+        Some(KitInstrumentKeyword::VelocityNormal) => {
             let (input, v) = parse_u8_or_identifier(input)?;
             match v {
                 Either::Left(n) => Ok((input, InstrumentProp::VelocityNormal(n))),
                 Either::Right(r) => Ok((input, InstrumentProp::VelocityNormalRef(r.to_string()))),
             }
         }
-        "velocity_accent" => {
+        Some(KitInstrumentKeyword::VelocityAccent) => {
             let (input, v) = parse_u8_or_identifier(input)?;
             match v {
                 Either::Left(n) => Ok((input, InstrumentProp::VelocityAccent(n))),
                 Either::Right(r) => Ok((input, InstrumentProp::VelocityAccentRef(r.to_string()))),
             }
         }
-        "velocity_ghost" => {
+        Some(KitInstrumentKeyword::VelocityGhost) => {
             let (input, v) = parse_u8_or_identifier(input)?;
             match v {
                 Either::Left(n) => Ok((input, InstrumentProp::VelocityGhost(n))),
                 Either::Right(r) => Ok((input, InstrumentProp::VelocityGhostRef(r.to_string()))),
             }
         }
-        _ => Err(nom::Err::Error(nom::error::Error::new(
+        None => Err(nom::Err::Error(nom::error::Error::new(
             input,
             nom::error::ErrorKind::Tag,
         ))),
@@ -241,7 +245,7 @@ fn parse_instrument(input: &str) -> IResult<&str, KitInstrument> {
 /// キットブロック全体をパースする。
 /// Parse a full kit block.
 pub fn parse_kit(input: &str) -> IResult<&str, KitDef> {
-    let (input, _) = tag("kit")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Kit.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, name) = identifier(input)?;
     let (input, _) = ws(input)?;
@@ -249,7 +253,7 @@ pub fn parse_kit(input: &str) -> IResult<&str, KitDef> {
     let (input, _) = ws(input)?;
 
     // Parse device line
-    let (input, _) = tag("device")(input)?;
+    let (input, _) = tag(KitKeyword::Device.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, device) = identifier(input)?;
     let (input, _) = ws(input)?;

@@ -1,6 +1,63 @@
+use crate::ast::instrument::InstrumentKeyword;
+use crate::ast::keyword::keyword_enum;
 use crate::ast::unresolved::UnresolvedKitInstrumentVarRefs;
+use crate::ast::TopLevelKeyword;
 use crate::domain::channel::MidiChannel;
 use crate::domain::pitch::NoteName;
+
+keyword_enum! {
+    /// kit 本体のキーワード
+    /// Keywords in a kit body
+    pub enum KitKeyword {
+        /// 使用する device の参照
+        /// Reference to the device to use
+        Device => TopLevelKeyword::Device.keyword(),
+            reserved: TopLevelKeyword::Device.is_reserved(),
+            "MIDIデバイス参照";
+    }
+}
+
+keyword_enum! {
+    /// kit 内の楽器のプロパティのキーワード。綴りは `InstrumentKeyword` と共通
+    /// Property keywords of an instrument in a kit, spelled as in `InstrumentKeyword`
+    pub enum KitInstrumentKeyword {
+        /// MIDI チャンネル
+        /// MIDI channel
+        Channel => InstrumentKeyword::Channel.keyword(),
+            reserved: InstrumentKeyword::Channel.is_reserved(),
+            InstrumentKeyword::Channel.description();
+        /// 常に鳴らす固定ノート
+        /// Fixed note to always play
+        Note => InstrumentKeyword::Note.keyword(),
+            reserved: InstrumentKeyword::Note.is_reserved(),
+            InstrumentKeyword::Note.description();
+        /// 通常の Gate 比率
+        /// Normal gate ratio
+        GateNormal => InstrumentKeyword::GateNormal.keyword(),
+            reserved: InstrumentKeyword::GateNormal.is_reserved(),
+            InstrumentKeyword::GateNormal.description();
+        /// スタッカートの Gate 比率
+        /// Staccato gate ratio
+        GateStaccato => InstrumentKeyword::GateStaccato.keyword(),
+            reserved: InstrumentKeyword::GateStaccato.is_reserved(),
+            InstrumentKeyword::GateStaccato.description();
+        /// 通常ベロシティ
+        /// Normal velocity
+        VelocityNormal => InstrumentKeyword::VelocityNormal.keyword(),
+            reserved: InstrumentKeyword::VelocityNormal.is_reserved(),
+            InstrumentKeyword::VelocityNormal.description();
+        /// アクセントベロシティ
+        /// Accent velocity
+        VelocityAccent => InstrumentKeyword::VelocityAccent.keyword(),
+            reserved: InstrumentKeyword::VelocityAccent.is_reserved(),
+            InstrumentKeyword::VelocityAccent.description();
+        /// ゴーストベロシティ
+        /// Ghost velocity
+        VelocityGhost => InstrumentKeyword::VelocityGhost.keyword(),
+            reserved: InstrumentKeyword::VelocityGhost.is_reserved(),
+            InstrumentKeyword::VelocityGhost.description();
+    }
+}
 
 /// キット内インストゥルメントのノート指定
 /// Note specification for an instrument within a kit
@@ -60,4 +117,32 @@ pub struct KitDef {
     /// キット内インストゥルメントのリスト
     /// List of instruments within the kit
     pub instruments: Vec<KitInstrument>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::keyword::assert_keywords;
+
+    /// 綴りと順序、綴りからの逆引きを確かめる。
+    /// Checks the spellings, their order, and the reverse lookup.
+    #[test]
+    fn kit_keyword_spellings() {
+        assert_keywords::<KitKeyword>(&["device"]);
+    }
+
+    /// 綴りと順序、綴りからの逆引きを確かめる。
+    /// Checks the spellings, their order, and the reverse lookup.
+    #[test]
+    fn kit_instrument_keyword_spellings() {
+        assert_keywords::<KitInstrumentKeyword>(&[
+            "channel",
+            "note",
+            "gate_normal",
+            "gate_staccato",
+            "velocity_normal",
+            "velocity_accent",
+            "velocity_ghost",
+        ]);
+    }
 }

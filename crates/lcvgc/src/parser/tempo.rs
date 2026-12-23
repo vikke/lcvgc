@@ -9,6 +9,7 @@ use nom::{
 
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
 use crate::ast::tempo::Tempo;
+use crate::ast::TopLevelKeyword;
 use crate::parser::common::ws1;
 
 /// 相対テンポ値をパースする: `+N` または `-N`。
@@ -31,7 +32,7 @@ fn relative_tempo(input: &str) -> IResult<&str, Tempo> {
 /// テンポ定義をパースする: `tempo <value>`
 /// Parse `tempo <value>`.
 pub fn parse_tempo(input: &str) -> IResult<&str, Tempo> {
-    let (input, _) = tag("tempo")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Tempo.keyword())(input)?;
     let (input, _) = ws1(input)?;
     alt((relative_tempo, map(nom_u16, Tempo::Absolute)))(input)
 }

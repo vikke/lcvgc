@@ -1,7 +1,9 @@
 use nom::{bytes::complete::tag, character::complete::char, combinator::opt, IResult};
 
 use crate::ast::clip::*;
+use crate::ast::clip_drum::DrumClipKeyword;
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
+use crate::ast::TopLevelKeyword;
 use crate::parser::cell_normalize::{expand_bar_jump_cells, expand_pipe_cells, CellToken};
 use crate::parser::clip_arpeggio::parse_arpeggio;
 use crate::parser::clip_bar_jump::parse_bar_jump;
@@ -14,10 +16,32 @@ use crate::parser::clip_options::parse_clip_options;
 use crate::parser::clip_repetition::parse_repetition;
 use crate::parser::common::{identifier, parse_u16, ws, ws1};
 
+/// clip 本体がドラム clip かどうかを先読みで判定する。
+///
+/// `use` の直後が半角空白のときだけドラム clip とみなす（タブや改行は不可）。
+///
+/// Peeks whether a clip body is a drum clip.
+///
+/// Only `use` directly followed by an ASCII space counts; a tab or a newline does not.
+///
+/// # Arguments
+/// * `input` - `{` より後の入力 / Input after `{`
+///
+/// # Returns
+/// ドラム clip なら `true` / `true` for a drum clip
+fn is_drum_body(input: &str) -> bool {
+    input
+        .trim_start()
+        .strip_prefix(DrumClipKeyword::Use.keyword())
+        .is_some_and(|rest| rest.starts_with(' '))
+}
+
+/// `clip NAME [options] { body }` ブロックをパースする。
+///
 /// Parse a `clip NAME [options] { body }` block.
 pub fn parse_clip(input: &str) -> IResult<&str, ClipDef> {
     let (input, _) = ws(input)?;
-    let (input, _) = tag("clip")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Clip.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, name) = identifier(input)?;
     let (input, _) = ws(input)?;
@@ -28,7 +52,7 @@ pub fn parse_clip(input: &str) -> IResult<&str, ClipDef> {
 
     // ドラムクリップかどうかを先読みで判定（"use"キーワードで始まるか）
     // Peek to determine if this is a drum clip (starts with "use" keyword)
-    if input.trim_start().starts_with("use ") {
+    if is_drum_body(input) {
         let (input, body) = parse_drum_body(input)?;
         let (input, _) = ws(input)?;
         let (input, _) = char('}')(input)?;
@@ -143,7 +167,7 @@ fn parse_pitched_body(mut input: &str) -> IResult<&str, PitchedClipBody> {
             //   - identifier that does NOT parse as a note token → another
             //     instrument line, break (new behavior)
             if let Ok((_, next_ident)) = identifier(current) {
-                if next_ident == inst_name || next_ident == "resolution" {
+                if next_ident == inst_name || next_ident == DrumClipKeyword::Resolution.keyword() {
                     break;
                 }
                 let after_ident = &current[next_ident.len()..];
@@ -400,14 +424,16 @@ fn read_logical_drum_line(input: &str) -> (String, &str) {
     (acc, cursor)
 }
 
+/// ドラム clip の本体をパースする。
+///
 /// Parse the body of a drum clip.
 fn parse_drum_body(input: &str) -> IResult<&str, DrumClipBody> {
     let (input, _) = ws(input)?;
-    let (input, _) = tag("use")(input)?;
+    let (input, _) = tag(DrumClipKeyword::Use.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, kit) = identifier(input)?;
     let (input, _) = ws(input)?;
-    let (input, _) = tag("resolution")(input)?;
+    let (input, _) = tag(DrumClipKeyword::Resolution.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, resolution) = parse_u16(input)?;
 

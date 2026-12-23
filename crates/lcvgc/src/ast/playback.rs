@@ -1,3 +1,31 @@
+use crate::ast::keyword::keyword_enum;
+use crate::ast::TopLevelKeyword;
+
+keyword_enum! {
+    /// `[...]` の繰り返し指定のキーワード。play と session で共用する（補完の表示順）
+    /// Repeat keywords in `[...]`, shared by play and session, in completion order
+    pub enum RepeatKeyword {
+        /// 回数指定 `[repeat N]`
+        /// Repeat count `[repeat N]`
+        Repeat => "repeat", reserved: true, "繰り返し回数";
+        /// 無限ループ `[loop]`
+        /// Infinite loop `[loop]`
+        Loop => "loop", reserved: true, "無限ループ";
+    }
+}
+
+keyword_enum! {
+    /// `play` の対象の種類を示すキーワード
+    /// Keyword telling the kind of target of `play`
+    pub enum PlayTargetKeyword {
+        /// セッションの再生 `play session NAME`
+        /// Plays a session `play session NAME`
+        Session => TopLevelKeyword::Session.keyword(),
+            reserved: TopLevelKeyword::Session.is_reserved(),
+            "セッション再生";
+    }
+}
+
 /// 再生のリピート指定
 /// Repeat specification for playback
 #[derive(Debug, Clone, PartialEq)]
@@ -110,4 +138,24 @@ pub struct UnmuteCommand {
     /// アンミュート対象の clip 名
     /// Target clip name to unmute
     pub target: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::keyword::assert_keywords;
+
+    /// 綴りと順序、綴りからの逆引きを確かめる。
+    /// Checks the spellings, their order, and the reverse lookup.
+    #[test]
+    fn repeat_keyword_spellings() {
+        assert_keywords::<RepeatKeyword>(&["repeat", "loop"]);
+    }
+
+    /// 綴りと順序、綴りからの逆引きを確かめる。
+    /// Checks the spellings, their order, and the reverse lookup.
+    #[test]
+    fn play_target_keyword_spellings() {
+        assert_keywords::<PlayTargetKeyword>(&["session"]);
+    }
 }

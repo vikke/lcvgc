@@ -10,7 +10,8 @@ use crate::ast::doc::{ExampleRender, SyntaxDoc};
 use crate::ast::scene::*;
 #[cfg(test)]
 use crate::ast::tempo::Tempo;
-use crate::parser::common::{identifier, ws, ws1};
+use crate::ast::TopLevelKeyword;
+use crate::parser::common::{identifier, keyword_prefix, ws, ws1};
 use crate::parser::tempo::parse_tempo;
 
 /// オプションの重み接尾辞をパースする: `*3`
@@ -58,7 +59,7 @@ fn parse_probability(input: &str) -> IResult<&str, u8> {
 /// `mute` must be followed by whitespace so that identifiers like `mute_drum`
 /// are not consumed.
 fn parse_mute_prefix(input: &str) -> IResult<&str, ()> {
-    let (rest, _) = tag("mute")(input)?;
+    let (rest, _) = tag(SceneKeyword::Mute.keyword())(input)?;
     let (rest, _) = space1(rest)?;
     Ok((rest, ()))
 }
@@ -99,15 +100,24 @@ fn parse_clip_entry(input: &str) -> IResult<&str, SceneEntry> {
 }
 
 /// シーンエントリ（テンポまたはクリップ）を1つパースする。
+/// `tempo` の後に値が続かなければ、`tempo` という名前の clip として読む。
 /// Parse a single scene entry (tempo or clip).
+/// If no value follows `tempo`, it is read as a clip named `tempo`.
 fn parse_scene_entry(input: &str) -> IResult<&str, SceneEntry> {
-    alt((map(parse_tempo, SceneEntry::Tempo), parse_clip_entry))(input)
+    match keyword_prefix::<SceneKeyword>(input) {
+        Ok((_, SceneKeyword::Tempo)) => {
+            alt((map(parse_tempo, SceneEntry::Tempo), parse_clip_entry))(input)
+        }
+        // `mute` の前置は clip 行の一部なので、clip 行のパーサが読む
+        // The `mute` prefix is part of a clip entry, so the clip-entry parser reads it
+        Ok((_, SceneKeyword::Mute)) | Err(_) => parse_clip_entry(input),
+    }
 }
 
 /// シーン定義をパースする: `scene NAME { entries... }`
 /// Parse a scene definition: `scene NAME { entries... }`
 pub fn parse_scene(input: &str) -> IResult<&str, SceneDef> {
-    let (input, _) = tag("scene")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Scene.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, name) = identifier(input)?;
     let (input, _) = ws(input)?;

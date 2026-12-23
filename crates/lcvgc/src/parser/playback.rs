@@ -1,29 +1,34 @@
 use nom::{
-    branch::alt,
     bytes::complete::tag,
     character::complete::{char, space0, space1},
-    combinator::{map, opt},
+    combinator::opt,
     sequence::{delimited, preceded, tuple},
     IResult,
 };
 
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
 use crate::ast::playback::*;
-use crate::parser::common::{identifier, parse_u32};
+use crate::ast::TopLevelKeyword;
+use crate::parser::common::{identifier, keyword, keyword_prefix, parse_u32};
+
+/// リピート指定の中身をパースする: `repeat N` または `loop`
+/// Parse the contents of a repeat spec: `repeat N` or `loop`
+fn parse_repeat_spec(input: &str) -> IResult<&str, RepeatSpec> {
+    let (input, kind) = keyword::<RepeatKeyword>(input)?;
+    match kind {
+        RepeatKeyword::Repeat => {
+            let (input, _) = space1(input)?;
+            let (input, n) = parse_u32(input)?;
+            Ok((input, RepeatSpec::Count(n)))
+        }
+        RepeatKeyword::Loop => Ok((input, RepeatSpec::Loop)),
+    }
+}
 
 /// ブラケット内のリピート指定をパースする: `[repeat N]` または `[loop]`
 /// Parse repeat spec inside brackets: `[repeat N]` or `[loop]`
 fn parse_bracket_repeat(input: &str) -> IResult<&str, RepeatSpec> {
-    delimited(
-        tuple((space0, char('['))),
-        alt((
-            map(tuple((tag("repeat"), space1, parse_u32)), |(_, _, n)| {
-                RepeatSpec::Count(n)
-            }),
-            map(tag("loop"), |_| RepeatSpec::Loop),
-        )),
-        char(']'),
-    )(input)
+    delimited(tuple((space0, char('['))), parse_repeat_spec, char(']'))(input)
 }
 
 /// 再生コマンドをパースする: `play NAME`, `play NAME [repeat N]`, `play NAME [loop]`,
@@ -31,19 +36,23 @@ fn parse_bracket_repeat(input: &str) -> IResult<&str, RepeatSpec> {
 /// Parse: `play NAME`, `play NAME [repeat N]`, `play NAME [loop]`,
 ///        `play session NAME`, `play session NAME [...]`
 pub fn parse_play(input: &str) -> IResult<&str, PlayCommand> {
-    let (input, _) = tag("play")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Play.keyword())(input)?;
     let (input, _) = space1(input)?;
 
-    // Try "session NAME" first
-    let (input, target) =
-        if let Ok((rest, _)) = tag::<&str, &str, nom::error::Error<&str>>("session")(input) {
-            let (rest, _) = space1(rest)?;
-            let (rest, name) = identifier(rest)?;
+    // 先に `session NAME` を試す。語全体ではなく前方一致で見るので、
+    // `play session_a` は scene 名にならず、`session` の直後で失敗する
+    // Try `session NAME` first. This is a prefix match rather than a whole-word
+    // match, so `play session_a` is not a scene name; it fails after `session`
+    let (input, target) = match keyword_prefix::<PlayTargetKeyword>(input) {
+        Ok((rest, PlayTargetKeyword::Session)) => {
+            let (rest, name) = preceded(space1, identifier)(rest)?;
             (rest, PlayTarget::Session(name.to_string()))
-        } else {
+        }
+        Err(_) => {
             let (rest, name) = identifier(input)?;
             (rest, PlayTarget::Scene(name.to_string()))
-        };
+        }
+    };
 
     let (input, repeat) = match opt(parse_bracket_repeat)(input)? {
         (rest, Some(r)) => (rest, r),
@@ -56,7 +65,7 @@ pub fn parse_play(input: &str) -> IResult<&str, PlayCommand> {
 /// 停止コマンドをパースする: `stop` または `stop NAME`
 /// Parse: `stop` or `stop NAME`
 pub fn parse_stop(input: &str) -> IResult<&str, StopCommand> {
-    let (input, _) = tag("stop")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Stop.keyword())(input)?;
     let (input, target) = opt(preceded(space1, identifier))(input)?;
     Ok((
         input,
@@ -77,7 +86,7 @@ pub fn parse_stop(input: &str) -> IResult<&str, StopCommand> {
 /// resolution and no-op handling on name mismatch are performed by the
 /// evaluator.
 pub fn parse_pause(input: &str) -> IResult<&str, PauseCommand> {
-    let (input, _) = tag("pause")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Pause.keyword())(input)?;
     let (input, target) = opt(preceded(space1, identifier))(input)?;
     Ok((
         input,
@@ -96,7 +105,7 @@ pub fn parse_pause(input: &str) -> IResult<&str, PauseCommand> {
 /// `NAME` is a paused scene/session name or a clip name. No-op handling on
 /// name mismatch is performed by the evaluator.
 pub fn parse_resume(input: &str) -> IResult<&str, ResumeCommand> {
-    let (input, _) = tag("resume")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Resume.keyword())(input)?;
     let (input, target) = opt(preceded(space1, identifier))(input)?;
     Ok((
         input,
@@ -116,7 +125,7 @@ pub fn parse_resume(input: &str) -> IResult<&str, ResumeCommand> {
 /// No-op handling on name mismatch happens in the evaluator. A bare `mute`
 /// is rejected because scene/session-wide control belongs to `stop`.
 pub fn parse_mute(input: &str) -> IResult<&str, MuteCommand> {
-    let (input, _) = tag("mute")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Mute.keyword())(input)?;
     let (input, _) = space1(input)?;
     let (input, name) = identifier(input)?;
     Ok((
@@ -136,7 +145,7 @@ pub fn parse_mute(input: &str) -> IResult<&str, MuteCommand> {
 /// No-op handling on name mismatch happens in the evaluator. A bare `unmute`
 /// is rejected.
 pub fn parse_unmute(input: &str) -> IResult<&str, UnmuteCommand> {
-    let (input, _) = tag("unmute")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Unmute.keyword())(input)?;
     let (input, _) = space1(input)?;
     let (input, name) = identifier(input)?;
     Ok((

@@ -1,8 +1,10 @@
 use nom::{bytes::complete::tag, character::complete::char, IResult};
 
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
+use crate::ast::playback::RepeatKeyword;
 use crate::ast::session::*;
-use crate::parser::common::{identifier, parse_u32, ws, ws1};
+use crate::ast::TopLevelKeyword;
+use crate::parser::common::{identifier, keyword_prefix, parse_u32, ws, ws1};
 
 /// セッションエントリの修飾子をパースする: `[repeat N]` または `[loop]`
 /// Parse a session entry modifier: `[repeat N]` or `[loop]`.
@@ -10,19 +12,20 @@ fn session_modifier(input: &str) -> IResult<&str, SessionRepeat> {
     let (input, _) = char('[')(input)?;
     let (input, _) = ws(input)?;
 
-    // Try "repeat N" first, then "loop"
-    if let Ok((input, _)) = tag::<&str, &str, nom::error::Error<&str>>("repeat")(input) {
-        let (input, _) = ws1(input)?;
-        let (input, n) = parse_u32(input)?;
-        let (input, _) = ws(input)?;
-        let (input, _) = char(']')(input)?;
-        Ok((input, SessionRepeat::Count(n)))
-    } else {
-        let (input, _) = tag("loop")(input)?;
-        let (input, _) = ws(input)?;
-        let (input, _) = char(']')(input)?;
-        Ok((input, SessionRepeat::Loop))
-    }
+    // `[repeatx 3]` の失敗位置を `repeat` の直後に保つため、前方一致で分岐する
+    // Dispatch on a prefix match so that `[repeatx 3]` fails right after `repeat`
+    let (input, kind) = keyword_prefix::<RepeatKeyword>(input)?;
+    let (input, repeat) = match kind {
+        RepeatKeyword::Repeat => {
+            let (input, _) = ws1(input)?;
+            let (input, n) = parse_u32(input)?;
+            (input, SessionRepeat::Count(n))
+        }
+        RepeatKeyword::Loop => (input, SessionRepeat::Loop),
+    };
+    let (input, _) = ws(input)?;
+    let (input, _) = char(']')(input)?;
+    Ok((input, repeat))
 }
 
 /// セッションエントリを1つパースする: シーン名とオプションの `[repeat N]` または `[loop]`
@@ -51,7 +54,7 @@ fn session_entry(input: &str) -> IResult<&str, SessionEntry> {
 /// セッション定義をパースする: `session NAME { entries... }`
 /// Parse `session NAME { entries... }`.
 pub fn parse_session(input: &str) -> IResult<&str, SessionDef> {
-    let (input, _) = tag("session")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Session.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, name) = identifier(input)?;
     let (input, _) = ws(input)?;

@@ -1,73 +1,61 @@
 use nom::branch::alt;
-use nom::bytes::complete::tag;
 use nom::character::complete::char;
 use nom::IResult;
 
-use crate::ast::clip_options::ClipOptions;
+use crate::ast::clip_options::{ClipOptionKeyword, ClipOptions, OctaveShiftToken};
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
-use crate::parser::common::{parse_u32, parse_u8, ws, ws1};
+use crate::parser::common::{keyword_prefix, parse_u32, parse_u8, ws, ws1};
 use crate::parser::scale::scale_token;
 
-/// `[bars N]` 形式の小節数指定をパースする。
+/// キーワードで始まるオプション（`[bars N]` / `[time N/N]` / `[scale ROOT_TYPE]`）を
+/// パースする（例: `[bars 2]`, `[time 3/4]`, `[scale c_minor]`）。
 ///
-/// Parse `[bars N]` option.
-fn parse_bars_option(input: &str) -> IResult<&str, ClipOptions> {
+/// Parse an option that starts with a keyword: `[bars N]`, `[time N/N]`, or
+/// `[scale ROOT_TYPE]` (e.g. `[bars 2]`, `[time 3/4]`, `[scale c_minor]`).
+fn parse_keyword_option(input: &str) -> IResult<&str, ClipOptions> {
     let (input, _) = char('[')(input)?;
     let (input, _) = ws(input)?;
-    let (input, _) = tag("bars")(input)?;
+    let (input, kind) = keyword_prefix::<ClipOptionKeyword>(input)?;
     let (input, _) = ws1(input)?;
-    let (input, n) = parse_u32(input)?;
+    let mut options = ClipOptions::default();
+    let input = match kind {
+        ClipOptionKeyword::Bars => {
+            let (input, n) = parse_u32(input)?;
+            options.bars = Some(n);
+            input
+        }
+        ClipOptionKeyword::Time => {
+            let (input, num) = parse_u8(input)?;
+            let (input, _) = char('/')(input)?;
+            let (input, den) = parse_u8(input)?;
+            options.time_sig = Some((num, den));
+            input
+        }
+        ClipOptionKeyword::Scale => {
+            let (input, scale) = scale_token(input)?;
+            options.scale = Some(scale);
+            input
+        }
+    };
     let (input, _) = ws(input)?;
     let (input, _) = char(']')(input)?;
-    Ok((
-        input,
-        ClipOptions {
-            bars: Some(n),
-            ..Default::default()
-        },
-    ))
+    Ok((input, options))
 }
 
-/// `[time N/N]` 形式の拍子指定をパースする。
+/// 先頭のオクターブシフト記号を 1 つ読む。後続の空白は消費しない。
 ///
-/// Parse `[time N/N]` option.
-fn parse_time_option(input: &str) -> IResult<&str, ClipOptions> {
-    let (input, _) = char('[')(input)?;
-    let (input, _) = ws(input)?;
-    let (input, _) = tag("time")(input)?;
-    let (input, _) = ws1(input)?;
-    let (input, num) = parse_u8(input)?;
-    let (input, _) = char('/')(input)?;
-    let (input, den) = parse_u8(input)?;
-    let (input, _) = ws(input)?;
-    let (input, _) = char(']')(input)?;
-    Ok((
-        input,
-        ClipOptions {
-            time_sig: Some((num, den)),
-            ..Default::default()
-        },
-    ))
-}
-
-/// `[scale ROOT_TYPE]` 形式のスケール指定をパースする（例: `[scale c_minor]`）。
+/// Reads one leading octave-shift symbol. Trailing whitespace is not consumed.
 ///
-/// Parse `[scale ROOT_TYPE]` option (e.g. `[scale c_minor]`).
-fn parse_scale_option(input: &str) -> IResult<&str, ClipOptions> {
-    let (input, _) = char('[')(input)?;
-    let (input, _) = ws(input)?;
-    let (input, _) = tag("scale")(input)?;
-    let (input, _) = ws1(input)?;
-    let (input, scale) = scale_token(input)?;
-    let (input, _) = ws(input)?;
-    let (input, _) = char(']')(input)?;
-    Ok((
-        input,
-        ClipOptions {
-            scale: Some(scale),
-            ..Default::default()
-        },
-    ))
+/// # Arguments
+/// * `input` - 入力 / Input
+///
+/// # Returns
+/// (残り入力, 記号)。先頭が記号でなければ `None`
+/// (remaining input, symbol), or `None` if the input does not start with one
+fn octave_shift_token(input: &str) -> Option<(&str, OctaveShiftToken)> {
+    OctaveShiftToken::ALL
+        .into_iter()
+        .find_map(|token| Some((input.strip_prefix(token.keyword())?, token)))
 }
 
 /// `[>>]` / `[<<]` 形式のオクターブシフト指定をパースする。
@@ -84,18 +72,13 @@ fn parse_octave_shift_option(input: &str) -> IResult<&str, ClipOptions> {
 
     let mut shift: i32 = 0;
     let mut count = 0usize;
-    loop {
-        if let Ok((r, _)) = tag::<_, _, nom::error::Error<&str>>(">>")(input) {
-            shift += 1;
-            input = r;
-        } else if let Ok((r, _)) = tag::<_, _, nom::error::Error<&str>>("<<")(input) {
-            shift -= 1;
-            input = r;
-        } else {
-            break;
-        }
+    while let Some((r, token)) = octave_shift_token(input) {
+        shift += match token {
+            OctaveShiftToken::Up => 1,
+            OctaveShiftToken::Down => -1,
+        };
         count += 1;
-        let (r, _) = ws(input)?;
+        let (r, _) = ws(r)?;
         input = r;
     }
 
@@ -124,12 +107,7 @@ fn parse_octave_shift_option(input: &str) -> IResult<&str, ClipOptions> {
 ///
 /// Parse a single clip option bracket.
 fn parse_single_option(input: &str) -> IResult<&str, ClipOptions> {
-    alt((
-        parse_bars_option,
-        parse_time_option,
-        parse_scale_option,
-        parse_octave_shift_option,
-    ))(input)
+    alt((parse_keyword_option, parse_octave_shift_option))(input)
 }
 
 /// 2つの `ClipOptions` をマージする。`other` に設定されたフィールドが優先される。

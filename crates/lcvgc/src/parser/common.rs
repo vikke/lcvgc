@@ -2,49 +2,15 @@ use nom::{
     branch::alt,
     bytes::complete::{tag, take_while, take_while1},
     character::complete::{char, digit1, multispace1, one_of},
-    combinator::{map, map_res, opt, value},
+    combinator::{map, map_opt, map_res, opt, value},
     multi::many0,
     IResult,
 };
 
 use crate::ast::common::*;
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
+use crate::ast::keyword::{reserved_keywords, Keyword};
 use crate::domain::pitch::{NoteName, Octave};
-
-/// 予約語の一覧
-/// List of reserved keywords
-pub(crate) const RESERVED_KEYWORDS: &[&str] = &[
-    "device",
-    "instrument",
-    "kit",
-    "clip",
-    "scene",
-    "session",
-    "include",
-    "tempo",
-    "play",
-    "stop",
-    "pause",
-    "resume",
-    "mute",
-    "unmute",
-    "var",
-    "port",
-    "channel",
-    "note",
-    "gate_normal",
-    "gate_staccato",
-    "cc",
-    "use",
-    "resolution",
-    "arp",
-    "bars",
-    "time",
-    "scale",
-    "repeat",
-    "loop",
-    "transport",
-];
 
 /// 空白とコメント（行コメント `//` およびブロックコメント `/* */`）を消費する
 /// Consume whitespace and comments (line comments `//` and block comments `/* */`).
@@ -112,11 +78,70 @@ pub fn identifier(input: &str) -> IResult<&str, &str> {
     Ok((input, matched))
 }
 
+/// 語を 1 つ読み、キーワードの enum の variant に変換する
+///
+/// 識別子と同じ範囲（英字・数字・アンダースコア）を 1 語として読み、綴りが完全に
+/// 一致したときだけ成功する。後に続く空白は消費も検査もしない。`>>` のような記号は
+/// 識別子ではないので、この関数では読めない。
+///
+/// Read one word and convert it to a variant of a keyword enum.
+///
+/// The word spans the same characters as an identifier (letters, digits,
+/// underscores) and must match a spelling exactly. Following whitespace is
+/// neither consumed nor checked. Symbols such as `>>` are not identifiers and
+/// cannot be read by this function.
+///
+/// # Arguments
+/// * `input` - 語の先頭から始まる入力 / Input starting at the word
+///
+/// # Returns
+/// 残り入力と variant / The remaining input and the variant
+///
+/// # Errors
+/// 語が無い、または未知の語なら、語の先頭を指す `nom::Err::Error`（`alt` や `opt` で
+/// 回復できる）
+/// `nom::Err::Error` at the start of the word if there is no word or it is
+/// unknown, so `alt` and `opt` can recover
+pub fn keyword<K: Keyword>(input: &str) -> IResult<&str, K> {
+    map_opt(identifier, K::from_keyword)(input)
+}
+
+/// 入力の先頭と前方一致するキーワードを読む。複数が一致するときは最も長い綴りを選ぶ。
+///
+/// 語の終わりは確認しないので、`repeatx` は `Repeat` と残り `x` になる。続きの構文の
+/// 失敗位置をキーワードの直後に保ちたい分岐で使う。それ以外では `keyword` を使う。
+///
+/// Reads a keyword that prefixes the input, choosing the longest spelling when
+/// several match.
+///
+/// The end of the word is not checked, so `repeatx` yields `Repeat` with `x`
+/// remaining. Use this for dispatches that must keep the failure position of the
+/// following syntax right after the keyword; use `keyword` otherwise.
+///
+/// # Arguments
+/// * `input` - 入力 / Input
+///
+/// # Returns
+/// 残りの入力とキーワード / The remaining input and the keyword
+///
+/// # Errors
+/// どのキーワードとも一致しない場合、入力の先頭を指す `Err::Error`
+/// `Err::Error` at the start of the input when no keyword matches
+pub fn keyword_prefix<K: Keyword>(input: &str) -> IResult<&str, K> {
+    K::all()
+        .iter()
+        .copied()
+        .filter(|k| input.starts_with(k.keyword()))
+        .max_by_key(|k| k.keyword().len())
+        .map(|k| (&input[k.keyword().len()..], k))
+        .ok_or_else(|| nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Tag)))
+}
+
 /// 予約語でない識別子をパースする
 /// Parse an identifier that is not a reserved keyword.
 pub fn non_reserved_identifier(input: &str) -> IResult<&str, &str> {
     let (rest, ident) = identifier(input)?;
-    if RESERVED_KEYWORDS.contains(&ident) {
+    if is_reserved(ident) {
         Err(nom::Err::Error(nom::error::Error::new(
             input,
             nom::error::ErrorKind::Tag,
@@ -129,7 +154,7 @@ pub fn non_reserved_identifier(input: &str) -> IResult<&str, &str> {
 /// 文字列が予約語かどうかを判定する
 /// Check if a string is a reserved keyword.
 pub fn is_reserved(s: &str) -> bool {
-    RESERVED_KEYWORDS.contains(&s)
+    reserved_keywords().contains(&s)
 }
 
 /// 音名をパースする（すべて小文字）
@@ -337,6 +362,9 @@ pub const DOCS: &[SyntaxDoc] = &[SyntaxDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::clip_arpeggio::ArpeggioDirection;
+    use crate::ast::clip_options::OctaveShiftToken;
+    use crate::ast::device::DeviceKeyword;
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -369,6 +397,31 @@ mod tests {
     #[test]
     fn test_identifier_starts_with_digit_fails() {
         assert!(identifier("808tr").is_err());
+    }
+
+    /// 語全体が一致したときだけ variant になり、続く文字は読み残す。
+    /// Only a whole-word match yields a variant; what follows is left unread.
+    #[test]
+    fn keyword_matches_whole_words() {
+        assert_eq!(keyword("port IAC"), Ok((" IAC", DeviceKeyword::Port)));
+        assert_eq!(keyword("up,8)"), Ok((",8)", ArpeggioDirection::Up)));
+        assert_eq!(keyword("updown)"), Ok((")", ArpeggioDirection::UpDown)));
+    }
+
+    /// 未知の語・部分一致・語が無い入力は、語の先頭を指す `Error` になる（`Failure` ではない）。
+    /// Unknown words, partial matches, and missing words yield an `Error` (not a
+    /// `Failure`) at the start of the word.
+    #[test]
+    fn keyword_rejects_others_at_word_start() {
+        for input in [
+            "portX", "port_x y", "port1", "foo 1", " port", "Port", "", "{",
+        ] {
+            match keyword::<DeviceKeyword>(input) {
+                Err(nom::Err::Error(e)) => assert_eq!(e.input, input),
+                other => panic!("{input:?}: {other:?}"),
+            }
+        }
+        assert!(keyword::<OctaveShiftToken>(">>").is_err());
     }
 
     #[test]
@@ -490,6 +543,91 @@ mod tests {
         assert!(is_reserved("resume"));
         assert!(!is_reserved("bass"));
         assert!(!is_reserved("tr808"));
+    }
+
+    /// 予約語が期待する 33 語と過不足なく一致し、重複も無い。
+    /// 期待値の重複は意図したもの（定義とは独立に書いたスナップショット）。
+    /// The reserved words are exactly the expected 33, without duplicates.
+    /// The list is duplicated on purpose: a snapshot independent of the definition.
+    #[test]
+    fn reserved_keywords_are_exactly_the_expected_33() {
+        let mut expected = [
+            "device",
+            "instrument",
+            "kit",
+            "clip",
+            "scene",
+            "session",
+            "include",
+            "tempo",
+            "play",
+            "stop",
+            "pause",
+            "resume",
+            "mute",
+            "unmute",
+            "var",
+            "port",
+            "channel",
+            "note",
+            "gate_normal",
+            "gate_staccato",
+            "velocity_normal",
+            "velocity_accent",
+            "velocity_ghost",
+            "cc",
+            "use",
+            "resolution",
+            "arp",
+            "bars",
+            "time",
+            "scale",
+            "repeat",
+            "loop",
+            "transport",
+        ];
+        expected.sort_unstable();
+        let mut actual: Vec<&str> = reserved_keywords().to_vec();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        assert!(expected.iter().all(|w| is_reserved(w)));
+    }
+
+    /// 予約していないキーワード（値の語彙、記号）は予約語と判定しない。
+    /// Keywords that are not reserved (values, symbols) are reported as such.
+    #[test]
+    fn non_reserved_keywords_are_not_reserved() {
+        for word in [
+            "up", "down", "updown", "random", "major", "true", "false", ">>",
+        ] {
+            assert!(!is_reserved(word), "{word}");
+        }
+    }
+
+    /// 前方一致で読み、残りは消費しない。最長の綴りを選び、不一致なら先頭で失敗する。
+    /// Reads by prefix, leaves the rest, prefers the longest spelling, and fails
+    /// at the start of the input when nothing matches.
+    #[test]
+    fn keyword_prefix_reads_longest_match() {
+        use crate::ast::clip_arpeggio::ArpeggioDirection;
+        use crate::ast::playback::RepeatKeyword;
+
+        assert_eq!(
+            keyword_prefix("repeatx 3"),
+            Ok(("x 3", RepeatKeyword::Repeat))
+        );
+        assert_eq!(
+            keyword_prefix("updown,8"),
+            Ok((",8", ArpeggioDirection::UpDown))
+        );
+        assert_eq!(keyword_prefix("up"), Ok(("", ArpeggioDirection::Up)));
+        assert_eq!(
+            keyword_prefix::<RepeatKeyword>("rep"),
+            Err(nom::Err::Error(nom::error::Error::new(
+                "rep",
+                nom::error::ErrorKind::Tag
+            )))
+        );
     }
 
     #[test]

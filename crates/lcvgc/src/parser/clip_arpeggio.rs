@@ -1,5 +1,6 @@
-use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
+use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection, PitchedClipKeyword};
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
+use crate::parser::common::keyword;
 
 /// 先頭の空白文字を除去する。
 /// Trim leading whitespace.
@@ -26,7 +27,7 @@ fn parse_u16(input: &str) -> Option<(&str, u16)> {
 /// Parse an arpeggio specification in either `arp(direction)` or
 /// `arp(direction, resolution)` form. The second argument is optional.
 pub fn parse_arpeggio(input: &str) -> Option<(&str, Arpeggio)> {
-    let input = input.strip_prefix("arp")?;
+    let input = input.strip_prefix(PitchedClipKeyword::Arp.keyword())?;
     let input = ws(input);
     let input = input.strip_prefix('(')?;
     let input = ws(input);
@@ -56,20 +57,10 @@ pub fn parse_arpeggio(input: &str) -> Option<(&str, Arpeggio)> {
     ))
 }
 
-/// アルペジオの方向キーワードをパースする。
-/// Parse an arpeggio direction keyword.
+/// アルペジオの方向キーワードをパースする。1 語を読み、完全一致のみ受け付ける。
+/// Parse an arpeggio direction keyword. Reads one word; only exact matches are accepted.
 fn parse_direction(input: &str) -> Option<(&str, ArpeggioDirection)> {
-    if let Some(rest) = input.strip_prefix("updown") {
-        Some((rest, ArpeggioDirection::UpDown))
-    } else if let Some(rest) = input.strip_prefix("up") {
-        Some((rest, ArpeggioDirection::Up))
-    } else if let Some(rest) = input.strip_prefix("down") {
-        Some((rest, ArpeggioDirection::Down))
-    } else if let Some(rest) = input.strip_prefix("random") {
-        Some((rest, ArpeggioDirection::Random))
-    } else {
-        None
-    }
+    keyword(input).ok()
 }
 
 /// この構文の説明と例文（文法チュートリアルの素材。`lsp::tutorial` が集める）
@@ -116,6 +107,21 @@ pub const DOCS: &[SyntaxDoc] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 全ての方向を受け付け、余分な文字の付いた語は拒否する。
+    /// Every direction is accepted, and a word with extra characters is rejected.
+    #[test]
+    fn every_direction_matches_exactly() {
+        for direction in ArpeggioDirection::ALL {
+            let word = direction.keyword();
+            let (rest, arp) = parse_arpeggio(&format!("arp({word},8)"))
+                .map(|(rest, arp)| (rest.to_string(), arp))
+                .unwrap();
+            assert_eq!(rest, "");
+            assert_eq!(arp.direction, direction);
+            assert!(parse_arpeggio(&format!("arp({word}x)")).is_none());
+        }
+    }
 
     #[test]
     fn test_arp_up_16() {

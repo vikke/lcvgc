@@ -1,7 +1,56 @@
+use crate::ast::keyword::keyword_enum;
 use crate::ast::unresolved::UnresolvedVarRefs;
 use crate::ast::var::VarDef;
+use crate::ast::TopLevelKeyword;
 use crate::domain::channel::MidiChannel;
 use crate::domain::pitch::NoteName;
+
+keyword_enum! {
+    /// instrument 本体のキーワード（補完の表示順）
+    /// Keywords in an instrument body, in completion order
+    pub enum InstrumentKeyword {
+        /// 使用する device の参照
+        /// Reference to the device to use
+        Device => TopLevelKeyword::Device.keyword(),
+            reserved: TopLevelKeyword::Device.is_reserved(),
+            "MIDIデバイス参照";
+        /// MIDI チャンネル
+        /// MIDI channel
+        Channel => "channel", reserved: true, "MIDIチャンネル (1-16)";
+        /// 常に鳴らす固定ノート
+        /// Fixed note to always play
+        Note => "note", reserved: true, "固定ノート (ドラム用)";
+        /// 通常の Gate 比率
+        /// Normal gate ratio
+        GateNormal => "gate_normal", reserved: true, "通常Gate比率 (%)";
+        /// スタッカートの Gate 比率
+        /// Staccato gate ratio
+        GateStaccato => "gate_staccato", reserved: true, "スタッカートGate比率 (%)";
+        /// 通常ベロシティ
+        /// Normal velocity
+        VelocityNormal => "velocity_normal",
+            reserved: true,
+            "通常ベロシティ (0-127)";
+        /// アクセントベロシティ
+        /// Accent velocity
+        VelocityAccent => "velocity_accent",
+            reserved: true,
+            "アクセントベロシティ (0-127)";
+        /// ゴーストベロシティ
+        /// Ghost velocity
+        VelocityGhost => "velocity_ghost",
+            reserved: true,
+            "ゴーストベロシティ (0-127)";
+        /// CC の別名の定義
+        /// CC alias definition
+        Cc => "cc", reserved: true, "CCマッピング (エイリアス CC番号)";
+        /// ブロック内のローカル変数定義
+        /// Local variable definition in the block
+        Var => TopLevelKeyword::Var.keyword(),
+            reserved: TopLevelKeyword::Var.is_reserved(),
+            "ローカル変数定義";
+    }
+}
 
 /// CCパラメータのエイリアスマッピング
 /// CC parameter alias mapping
@@ -72,4 +121,28 @@ pub struct InstrumentDef {
     /// 未解決変数参照（§6 変数展開）
     /// Unresolved variable references (§6 variable expansion)
     pub unresolved: UnresolvedVarRefs,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::keyword::assert_keywords;
+
+    /// 綴りと順序、綴りからの逆引きを確かめる。
+    /// Checks the spellings, their order, and the reverse lookup.
+    #[test]
+    fn instrument_keyword_spellings() {
+        assert_keywords::<InstrumentKeyword>(&[
+            "device",
+            "channel",
+            "note",
+            "gate_normal",
+            "gate_staccato",
+            "velocity_normal",
+            "velocity_accent",
+            "velocity_ghost",
+            "cc",
+            "var",
+        ]);
+    }
 }

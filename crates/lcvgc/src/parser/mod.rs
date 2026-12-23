@@ -65,70 +65,86 @@ pub mod tempo;
 /// Variable parser module
 pub mod var;
 
+use nom::combinator::map;
 use nom::IResult;
 
-use crate::ast::Block;
+use crate::ast::{Block, TopLevelKeyword};
 use common::ws;
+
+/// 入力が指定したキーワードのブロックで始まるかを判定する。
+///
+/// `stop` / `pause` / `resume` は対象を省略できるので、直後の文字を問わない
+/// （`stopfoo` も `stop` で始まるとみなす）。他は直後が半角空白 1 個のときだけ
+/// 始まるとみなし、タブや改行は認めない。
+///
+/// Checks whether the input starts with a block of the given keyword.
+///
+/// `stop` / `pause` / `resume` may omit their target, so any following character
+/// is accepted (`stopfoo` also counts as starting with `stop`). All others must
+/// be followed by an ASCII space; a tab or newline does not count.
+///
+/// # Arguments
+/// * `keyword` - 調べるキーワード / Keyword to look for
+/// * `input` - 空白を読み飛ばした入力 / Input with leading whitespace skipped
+fn starts_block(keyword: TopLevelKeyword, input: &str) -> bool {
+    let Some(rest) = input.strip_prefix(keyword.keyword()) else {
+        return false;
+    };
+    match keyword {
+        TopLevelKeyword::Stop | TopLevelKeyword::Pause | TopLevelKeyword::Resume => true,
+        TopLevelKeyword::Device
+        | TopLevelKeyword::Instrument
+        | TopLevelKeyword::Kit
+        | TopLevelKeyword::Clip
+        | TopLevelKeyword::Scene
+        | TopLevelKeyword::Session
+        | TopLevelKeyword::Tempo
+        | TopLevelKeyword::Scale
+        | TopLevelKeyword::Var
+        | TopLevelKeyword::Include
+        | TopLevelKeyword::Play
+        | TopLevelKeyword::Mute
+        | TopLevelKeyword::Unmute => rest.starts_with(' '),
+    }
+}
 
 /// 先頭キーワードを見て、トップレベルブロックを1つパースする。
 /// Parse a single top-level block by peeking at the first keyword.
+///
+/// # Errors
+/// どのキーワードでも始まらなければ、空白を読み飛ばした位置の `nom::Err::Error`。
+/// 始まる場合は、そのブロックのパーサのエラー
+/// `nom::Err::Error` after the leading whitespace if no keyword matches;
+/// otherwise the error of the parser for that block
 pub fn parse_block(input: &str) -> IResult<&str, Block> {
     let (input, _) = ws(input)?;
-    let trimmed = input.trim_start();
-
-    if trimmed.starts_with("device ") {
-        let (r, v) = device::parse_device(input)?;
-        Ok((r, Block::Device(v)))
-    } else if trimmed.starts_with("instrument ") {
-        let (r, v) = instrument::parse_instrument(input)?;
-        Ok((r, Block::Instrument(v)))
-    } else if trimmed.starts_with("kit ") {
-        let (r, v) = kit::parse_kit(input)?;
-        Ok((r, Block::Kit(v)))
-    } else if trimmed.starts_with("clip ") {
-        let (r, v) = clip::parse_clip(input)?;
-        Ok((r, Block::Clip(v)))
-    } else if trimmed.starts_with("scene ") {
-        let (r, v) = scene::parse_scene(input)?;
-        Ok((r, Block::Scene(v)))
-    } else if trimmed.starts_with("session ") {
-        let (r, v) = session::parse_session(input)?;
-        Ok((r, Block::Session(v)))
-    } else if trimmed.starts_with("tempo ") {
-        let (r, v) = tempo::parse_tempo(input)?;
-        Ok((r, Block::Tempo(v)))
-    } else if trimmed.starts_with("scale ") {
-        let (r, v) = scale::parse_scale(input)?;
-        Ok((r, Block::Scale(v)))
-    } else if trimmed.starts_with("var ") {
-        let (r, v) = var::parse_var(input)?;
-        Ok((r, Block::Var(v)))
-    } else if trimmed.starts_with("include ") {
-        let (r, v) = include::parse_include(input)?;
-        Ok((r, Block::Include(v)))
-    } else if trimmed.starts_with("play ") {
-        let (r, v) = playback::parse_play(input)?;
-        Ok((r, Block::Play(v)))
-    } else if trimmed.starts_with("stop") {
-        let (r, v) = playback::parse_stop(input)?;
-        Ok((r, Block::Stop(v)))
-    } else if trimmed.starts_with("pause") {
-        let (r, v) = playback::parse_pause(input)?;
-        Ok((r, Block::Pause(v)))
-    } else if trimmed.starts_with("resume") {
-        let (r, v) = playback::parse_resume(input)?;
-        Ok((r, Block::Resume(v)))
-    } else if trimmed.starts_with("unmute ") {
-        let (r, v) = playback::parse_unmute(input)?;
-        Ok((r, Block::Unmute(v)))
-    } else if trimmed.starts_with("mute ") {
-        let (r, v) = playback::parse_mute(input)?;
-        Ok((r, Block::Mute(v)))
-    } else {
-        Err(nom::Err::Error(nom::error::Error::new(
+    let Some(keyword) = TopLevelKeyword::ALL
+        .into_iter()
+        .find(|k| starts_block(*k, input))
+    else {
+        return Err(nom::Err::Error(nom::error::Error::new(
             input,
             nom::error::ErrorKind::Tag,
-        )))
+        )));
+    };
+
+    match keyword {
+        TopLevelKeyword::Device => map(device::parse_device, Block::Device)(input),
+        TopLevelKeyword::Instrument => map(instrument::parse_instrument, Block::Instrument)(input),
+        TopLevelKeyword::Kit => map(kit::parse_kit, Block::Kit)(input),
+        TopLevelKeyword::Clip => map(clip::parse_clip, Block::Clip)(input),
+        TopLevelKeyword::Scene => map(scene::parse_scene, Block::Scene)(input),
+        TopLevelKeyword::Session => map(session::parse_session, Block::Session)(input),
+        TopLevelKeyword::Tempo => map(tempo::parse_tempo, Block::Tempo)(input),
+        TopLevelKeyword::Scale => map(scale::parse_scale, Block::Scale)(input),
+        TopLevelKeyword::Var => map(var::parse_var, Block::Var)(input),
+        TopLevelKeyword::Include => map(include::parse_include, Block::Include)(input),
+        TopLevelKeyword::Play => map(playback::parse_play, Block::Play)(input),
+        TopLevelKeyword::Stop => map(playback::parse_stop, Block::Stop)(input),
+        TopLevelKeyword::Pause => map(playback::parse_pause, Block::Pause)(input),
+        TopLevelKeyword::Resume => map(playback::parse_resume, Block::Resume)(input),
+        TopLevelKeyword::Mute => map(playback::parse_mute, Block::Mute)(input),
+        TopLevelKeyword::Unmute => map(playback::parse_unmute, Block::Unmute)(input),
     }
 }
 
@@ -233,6 +249,41 @@ mod tests {
     #[should_panic(expected = "blank")]
     fn assert_docs_parse_rejects_example_without_blocks() {
         assert_docs_parse(&[doc("blank", "// only a comment\n")]);
+    }
+
+    /// 半角空白なしで始められるのは stop / pause / resume だけ
+    /// Only stop / pause / resume may start a block without a following space
+    #[test]
+    fn only_stop_pause_resume_start_without_space() {
+        for k in TopLevelKeyword::ALL {
+            let word = k.keyword();
+            assert!(starts_block(k, &format!("{word} x")), "{word}");
+            let bare = matches!(
+                k,
+                TopLevelKeyword::Stop | TopLevelKeyword::Pause | TopLevelKeyword::Resume
+            );
+            for suffix in ["", "x", "\tx", "\nx"] {
+                assert_eq!(
+                    starts_block(k, &format!("{word}{suffix}")),
+                    bare,
+                    "{word}{suffix:?}"
+                );
+            }
+            assert!(!starts_block(k, &format!("x{word} x")), "{word}");
+        }
+    }
+
+    /// `ws` が読まない Unicode 空白が前にあると、その空白の位置で失敗する
+    /// Leading Unicode whitespace not consumed by `ws` fails at that whitespace
+    #[test]
+    fn leading_unicode_space_fails_at_the_space() {
+        for k in TopLevelKeyword::ALL {
+            let input = format!("\u{3000}{} x", k.keyword());
+            match parse_block(&input) {
+                Err(nom::Err::Error(e)) => assert_eq!(e.input, input),
+                other => panic!("{input}: {other:?}"),
+            }
+        }
     }
 
     #[test]

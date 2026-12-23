@@ -1,4 +1,23 @@
+use crate::ast::keyword::keyword_enum;
 use crate::ast::tempo::Tempo;
+use crate::ast::TopLevelKeyword;
+
+keyword_enum! {
+    /// scene 本体のキーワード（補完の表示順）
+    /// Keywords in a scene body, in completion order
+    pub enum SceneKeyword {
+        /// テンポ変化
+        /// Tempo change
+        Tempo => TopLevelKeyword::Tempo.keyword(),
+            reserved: TopLevelKeyword::Tempo.is_reserved(),
+            "テンポ変化 (絶対値 or +N)";
+        /// clip 行の前に付ける初期ミュート
+        /// Initial mute prefixed to a clip line
+        Mute => TopLevelKeyword::Mute.keyword(),
+            reserved: TopLevelKeyword::Mute.is_reserved(),
+            "§8.6: 続く clip 行を初期 mute 状態でロード";
+    }
+}
 
 /// シャッフル再生の候補クリップ
 /// A candidate clip for shuffle playback
@@ -46,4 +65,17 @@ pub struct SceneDef {
     /// シーン内のエントリリスト
     /// List of entries within the scene
     pub entries: Vec<SceneEntry>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::keyword::assert_keywords;
+
+    /// 綴りと順序、綴りからの逆引きを確かめる。
+    /// Checks the spellings, their order, and the reverse lookup.
+    #[test]
+    fn scene_keyword_spellings() {
+        assert_keywords::<SceneKeyword>(&["tempo", "mute"]);
+    }
 }

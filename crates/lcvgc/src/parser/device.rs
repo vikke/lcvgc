@@ -1,12 +1,15 @@
 use nom::{
     branch::alt,
-    bytes::complete::{tag, take_while, take_while1},
+    bytes::complete::{tag, take_while},
+    character::complete::space1,
     combinator::map,
+    sequence::preceded,
     IResult,
 };
 
-use crate::ast::device::DeviceDef;
+use crate::ast::device::{DeviceDef, DeviceKeyword};
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
+use crate::ast::TopLevelKeyword;
 use crate::parser::common::*;
 
 /// `port <VALUE>` 行の値（行末または `}` まで）を取り出す。
@@ -31,32 +34,37 @@ fn parse_transport_value(input: &str) -> IResult<&str, bool> {
     alt((map(tag("true"), |_| true), map(tag("false"), |_| false)))(input)
 }
 
-/// device ブロック内の単一行（`port ...` または `transport ...`）をパースする。
-/// `port` / `transport` の**順序は任意**で、いずれも最大 1 回まで指定できる。
-/// Parse a single entry (either `port` or `transport`) inside a device block.
-/// Order is arbitrary; each key may appear at most once.
+/// device ブロック内の単一行（`port ...` または `transport ...`）のパース結果。
+/// Parsed form of a single entry (either `port` or `transport`) inside a device block.
 enum DeviceEntry {
     Port(String),
     Transport(bool),
 }
 
+/// device ブロック内の単一行（`port ...` または `transport ...`）をパースする。
+/// `port` / `transport` の**順序は任意**で、いずれも最大 1 回まで指定できる。
+///
+/// 失敗位置（`portX` なら `X`、`transport maybe` なら行の先頭）が診断に出るため、
+/// 語読みの `keyword()` ではなく前方一致の `keyword_prefix()` で分岐する。
+///
+/// Parse a single entry (either `port` or `transport`) inside a device block.
+/// Order is arbitrary; each key may appear at most once.
+///
+/// The failure position (`X` for `portX`, the start of the line for `transport maybe`)
+/// shows up in diagnostics, so this dispatches with the prefix-matching
+/// `keyword_prefix()` rather than the word-reading `keyword()`.
 fn parse_device_entry(input: &str) -> IResult<&str, DeviceEntry> {
-    alt((
-        // transport true|false
-        |i| {
-            let (i, _) = tag("transport")(i)?;
-            let (i, _) = take_while1(|c: char| c == ' ' || c == '\t')(i)?;
-            let (i, v) = parse_transport_value(i)?;
-            Ok((i, DeviceEntry::Transport(v)))
-        },
-        // port <value>
-        |i| {
-            let (i, _) = tag("port")(i)?;
-            let (i, _) = take_while1(|c: char| c == ' ' || c == '\t')(i)?;
-            let (i, v) = port_line_value(i)?;
-            Ok((i, DeviceEntry::Port(v)))
-        },
-    ))(input)
+    let (rest, kind) = keyword_prefix::<DeviceKeyword>(input)?;
+    match kind {
+        DeviceKeyword::Transport => preceded(space1, parse_transport_value)(rest)
+            .map(|(rest, v)| (rest, DeviceEntry::Transport(v)))
+            // 値の誤りは行の先頭を指す
+            // An invalid value is reported at the start of the line
+            .map_err(|_: nom::Err<nom::error::Error<&str>>| {
+                nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Tag))
+            }),
+        DeviceKeyword::Port => map(preceded(space1, port_line_value), DeviceEntry::Port)(rest),
+    }
 }
 
 /// デバイスブロックをパースする: `device NAME { port PORT_STRING [transport BOOL] }`
@@ -71,7 +79,7 @@ fn parse_device_entry(input: &str) -> IResult<&str, DeviceEntry> {
 /// * The `port` value terminates at a newline or `}`, with surrounding whitespace trimmed.
 pub fn parse_device(input: &str) -> IResult<&str, DeviceDef> {
     let (input, _) = ws(input)?;
-    let (input, _) = tag("device")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Device.keyword())(input)?;
     let (input, _) = ws(input)?;
     let (input, name) = identifier(input)?;
     let (input, _) = ws(input)?;

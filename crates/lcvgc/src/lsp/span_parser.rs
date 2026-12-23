@@ -6,7 +6,7 @@
 //! Parses source text with position information (spans),
 //! providing block location data needed by LSP features.
 
-use crate::ast::Block;
+use crate::ast::{Block, TopLevelKeyword};
 use crate::parser::parse_block;
 
 /// ネストされたブロックコメント(`/* ... */`)をスキップし、残りの入力を返す
@@ -105,22 +105,44 @@ fn block_name(block: &Block) -> Option<&str> {
     }
 }
 
-/// 既知キーワード一覧（エラー回復用）
-/// Known keywords for error recovery
-const KEYWORDS: &[&str] = &[
-    "device ",
-    "instrument ",
-    "kit ",
-    "clip ",
-    "scene ",
-    "session ",
-    "tempo ",
-    "scale ",
-    "var ",
-    "include ",
-    "play ",
-    "stop",
-];
+/// 入力がトップレベルのブロックの先頭かどうかを判定する（エラー回復用）
+///
+/// 語の境界の扱いは `parse_block` の分岐に揃える。
+///
+/// Checks whether the input starts a top-level block (for error recovery).
+/// Word boundaries are handled the same way as in `parse_block`.
+///
+/// # Arguments
+/// * `input` - 先頭の空白を除いた入力 / Input without leading whitespace
+///
+/// # Returns
+/// いずれかのトップレベルキーワードで始まるブロックとみなせるなら `true`
+/// `true` if the input can be taken as a block led by a top-level keyword
+fn starts_block(input: &str) -> bool {
+    TopLevelKeyword::ALL.into_iter().any(|kw| {
+        let Some(rest) = input.strip_prefix(kw.keyword()) else {
+            return false;
+        };
+        match kw {
+            // 引数を省略できるので、後ろの空白を要求しない
+            // The argument is optional, so no following space is required
+            TopLevelKeyword::Stop | TopLevelKeyword::Pause | TopLevelKeyword::Resume => true,
+            TopLevelKeyword::Device
+            | TopLevelKeyword::Instrument
+            | TopLevelKeyword::Kit
+            | TopLevelKeyword::Clip
+            | TopLevelKeyword::Scene
+            | TopLevelKeyword::Session
+            | TopLevelKeyword::Tempo
+            | TopLevelKeyword::Scale
+            | TopLevelKeyword::Var
+            | TopLevelKeyword::Include
+            | TopLevelKeyword::Play
+            | TopLevelKeyword::Mute
+            | TopLevelKeyword::Unmute => rest.starts_with(' '),
+        }
+    })
+}
 
 /// 次のキーワードの開始位置を探す（エラー回復用）
 /// Finds the start position of the next keyword (for error recovery)
@@ -134,10 +156,8 @@ fn find_next_keyword(source: &str) -> Option<usize> {
             let rest = &source[i..];
             let trimmed = rest.trim_start();
             let trim_offset = rest.len() - trimmed.len();
-            for kw in KEYWORDS {
-                if trimmed.starts_with(kw) {
-                    return Some(i + trim_offset);
-                }
+            if starts_block(trimmed) {
+                return Some(i + trim_offset);
             }
         }
     }
@@ -190,33 +210,12 @@ fn snippet_for_display(s: &str, max: usize) -> String {
 /// # Returns
 /// 診断表示用の簡潔なエラーメッセージ / A concise error message for diagnostics
 fn describe_parse_error(block_input: &str, err: &nom::Err<nom::error::Error<&str>>) -> String {
-    // ブロック種別判定用のキーワード一覧。`parse_block` の分岐に揃える。
-    // 回復用の `KEYWORDS` とは用途が異なるため別途定義する。
-    // longest-match のため、接頭辞が衝突しない範囲で語順は問わない。
-    const BLOCK_KEYWORDS: &[&str] = &[
-        "device",
-        "instrument",
-        "kit",
-        "clip",
-        "scene",
-        "session",
-        "tempo",
-        "scale",
-        "var",
-        "include",
-        "play",
-        "stop",
-        "pause",
-        "resume",
-        "unmute",
-        "mute",
-    ];
     // ブロック種別を先頭キーワードから推定する（消費済みでも block_input には残っている）。
     let head = block_input.trim_start();
-    let kind = BLOCK_KEYWORDS
-        .iter()
-        .find(|kw| head.starts_with(**kw))
-        .copied();
+    let kind = TopLevelKeyword::ALL
+        .into_iter()
+        .map(TopLevelKeyword::keyword)
+        .find(|kw| head.starts_with(kw));
 
     // 失敗位置付近の断片を取り出す。nom Error が指す input を優先し、
     // 取れない場合（Incomplete 等）はブロック先頭を使う。
