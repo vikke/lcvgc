@@ -419,7 +419,7 @@ include ./setup.cvg       // 読み込む
 include ./drums.cvg       // drums.cvg内のinclude setup.cvg はスキップ
 ```
 
-LSPではファイルパスの補完が効く。
+ファイルパスの補完は、エディタのプラグイン（lcvgc.nvim）が提供する。エンジンはエディタと別の環境で動くことがあるため、パスの候補を返さない。
 
 ---
 
@@ -648,6 +648,7 @@ clip net_up [>> >> <<] {  // +1 オクターブ（合算結果）
 - `[>>]` … +1 オクターブ、`[<<]` … -1 オクターブ。
 - 括弧内に `>>` / `<<` を空白区切りで複数並べると **合算** される（`[>> >>]` で +2、`[>> <<]` で ±0）。
 - `[>>] [>>]` のように括弧を分けて複数指定した場合も合算される。
+- LSP は `[` の後の補完に `>>` / `<<` を出す。重ねて書けるため、`bars` などと違い、使用済みでも候補に残る。
 - `[bars ...]` / `[time ...]` / `[scale ...]` と任意の順序で併記できる。
 - シフトの対象は **音程楽器（pitched）の clip のみ**。ドラム clip では効果を持たない。
 - シフト後の MIDI ノート番号が範囲 (0-127) を外れる場合は **コンパイルエラー** となる。
@@ -1618,6 +1619,8 @@ stop main
 // （`stop <clip>` は Issue #43 で削除済み。以前の `stop drums_a` は `mute drums_a` 相当）
 ```
 
+`stop ` の後の LSP 補完は、定義済みの scene 名と session 名を出す。
+
 ### 10.3.1 一時停止と再開（pause / resume）
 
 tick（時間）を凍結したまま、あとで「その時点から」再開したい場合に使う。`stop` との違いは位相（ループ内の現在位置）が維持される点。詳しい比較は §10.4 を参照。
@@ -1645,6 +1648,7 @@ resume verse           // Paused の prev が verse なら全体 resume
 - `pause <scene/session>` / `resume <scene/session>` — 名前一致時のみ全体を操作。不一致は **no-op**（§11 方針で再生を止めない）
 - `pause <clip>` / `resume <clip>` — 該当 clip 単位で操作。active_scene に無い clip 名は **no-op**
 - 名前不一致時は eval 結果として `PausedNoop { reason }` / `ResumedNoop { reason }` が返る。LSP 診断で事前に Warning を出す
+- LSP は `pause ` / `resume ` の後の補完に、定義済みの scene / session / clip 名を出す
 
 ### 10.3.2 クリップのミュートと解除（mute / unmute）
 
@@ -1662,6 +1666,7 @@ unmute drums_a
 - 引数なしの `mute` / `unmute` はパースエラー（scene/session 全体の制御は `stop` / `pause` を使う）
 - active_scene に存在しない clip 名は **no-op**（`MutedNoop { reason }` / `UnmutedNoop { reason }` を返す）
 - LSP 診断で未定義 clip 名に対して Warning を事前表示する
+- LSP は `mute ` / `unmute ` の後の補完に、定義済みの clip 名を出す
 - `unmute` は既に mute されていない clip に対してもべき等（単に `Unmuted` を返す）
 - scene 定義側で**初期 mute 状態**を宣言したい場合は §8.6「初期ミュート（mute 前置）」を参照。トップレベル `mute <clip>` は **動的な実行時切替**、scene 内 `mute` 前置は **scene activate 時の初期状態**、と役割が分かれる。
 

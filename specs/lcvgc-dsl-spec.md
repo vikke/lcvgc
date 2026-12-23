@@ -419,7 +419,7 @@ include ./setup.cvg       // Loaded
 include ./drums.cvg       // The include setup.cvg inside drums.cvg is skipped
 ```
 
-The LSP provides file path completion.
+File path completion is provided by the editor plugin (lcvgc.nvim). The engine may run in a different environment from the editor, so it does not return path candidates.
 
 ---
 
@@ -648,6 +648,7 @@ Specification:
 - `[>>]` is +1 octave, `[<<]` is -1 octave.
 - Multiple `>>` / `<<` tokens separated by whitespace inside the bracket **accumulate** (`[>> >>]` is +2, `[>> <<]` is 0).
 - Specifying multiple separate brackets such as `[>>] [>>]` also accumulates.
+- The LSP offers `>>` / `<<` after `[`. Because they can be repeated, they stay in the candidates even when already used, unlike `bars` and the others.
 - It can be combined with `[bars ...]` / `[time ...]` / `[scale ...]` in any order.
 - The shift applies **only to pitched clips**. It has no effect on drum clips.
 - If a shifted MIDI note number falls outside the range (0-127), it is a **compile error**.
@@ -1618,6 +1619,8 @@ stop main
 // (`stop <clip>` was removed by Issue #43; the old `stop drums_a` is now `mute drums_a`)
 ```
 
+After `stop `, LSP completion offers the defined scene and session names.
+
 ### 10.3.1 Pause and Resume (pause / resume)
 
 Use these when you want to freeze the tick (time) and later resume "from that exact point". The difference from `stop` is that the phase (position inside the loop) is preserved. See §10.4 for a detailed comparison.
@@ -1645,6 +1648,7 @@ resume verse           // Global resume only if the paused prev was verse
 - `pause <scene/session>` / `resume <scene/session>` — acts on the whole playback only on name match. Mismatches are **no-ops** (per §11: never stop the sound)
 - `pause <clip>` / `resume <clip>` — acts on a single clip. Unknown clip names in `active_scene` are **no-ops**
 - On name mismatch, eval returns `PausedNoop { reason }` / `ResumedNoop { reason }`. The LSP raises a diagnostic Warning up front.
+- After `pause ` / `resume `, LSP completion offers the defined scene, session, and clip names
 
 ### 10.3.2 Muting and Unmuting Clips (mute / unmute)
 
@@ -1662,6 +1666,7 @@ unmute drums_a
 - Bare `mute` / `unmute` is a parse error (global scene/session control belongs to `stop` / `pause`)
 - Clip names not present in active_scene are **no-ops** (`MutedNoop { reason }` / `UnmutedNoop { reason }`)
 - The LSP raises a Warning up front when the target clip is undefined
+- After `mute ` / `unmute `, LSP completion offers the defined clip names
 - `unmute` is idempotent — running it on a clip that is not muted simply returns `Unmuted`
 - To declare an **initial mute state** on the scene definition side, see §8.6 "Initial Mute (`mute` Prefix)". The roles are split: top-level `mute <clip>` is **dynamic runtime toggling**, while the in-scene `mute` prefix is the **initial state at scene activation**.
 
