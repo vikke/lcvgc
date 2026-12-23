@@ -5,8 +5,9 @@ use nom::{
     IResult,
 };
 
-use crate::ast::device::DeviceDef;
+use crate::ast::device::{DeviceDef, DeviceKeyword};
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
+use crate::ast::TopLevelKeyword;
 use crate::parser::common::*;
 
 /// `port <VALUE>` 行の値（行末または `}` まで）を取り出す。
@@ -31,27 +32,37 @@ fn parse_transport_value(input: &str) -> IResult<&str, bool> {
     alt((map(tag("true"), |_| true), map(tag("false"), |_| false)))(input)
 }
 
-/// device ブロック内の単一行（`port ...` または `transport ...`）をパースする。
-/// `port` / `transport` の**順序は任意**で、いずれも最大 1 回まで指定できる。
-/// Parse a single entry (either `port` or `transport`) inside a device block.
-/// Order is arbitrary; each key may appear at most once.
+/// device ブロック内の単一行（`port ...` または `transport ...`）のパース結果。
+/// Parsed form of a single entry (either `port` or `transport`) inside a device block.
 enum DeviceEntry {
     Port(String),
     Transport(bool),
 }
 
+/// device ブロック内の単一行（`port ...` または `transport ...`）をパースする。
+/// `port` / `transport` の**順序は任意**で、いずれも最大 1 回まで指定できる。
+///
+/// 語読みの `keyword()` ではなく `alt` と `tag` を使うのは、失敗位置（`portX` なら `X`、
+/// `transport maybe` なら行の先頭）が診断に出るため。
+///
+/// Parse a single entry (either `port` or `transport`) inside a device block.
+/// Order is arbitrary; each key may appear at most once.
+///
+/// This uses `alt` and `tag` rather than the word-reading `keyword()` because the
+/// failure position (`X` for `portX`, the start of the line for `transport maybe`)
+/// shows up in diagnostics.
 fn parse_device_entry(input: &str) -> IResult<&str, DeviceEntry> {
     alt((
         // transport true|false
         |i| {
-            let (i, _) = tag("transport")(i)?;
+            let (i, _) = tag(DeviceKeyword::Transport.keyword())(i)?;
             let (i, _) = take_while1(|c: char| c == ' ' || c == '\t')(i)?;
             let (i, v) = parse_transport_value(i)?;
             Ok((i, DeviceEntry::Transport(v)))
         },
         // port <value>
         |i| {
-            let (i, _) = tag("port")(i)?;
+            let (i, _) = tag(DeviceKeyword::Port.keyword())(i)?;
             let (i, _) = take_while1(|c: char| c == ' ' || c == '\t')(i)?;
             let (i, v) = port_line_value(i)?;
             Ok((i, DeviceEntry::Port(v)))
@@ -71,7 +82,7 @@ fn parse_device_entry(input: &str) -> IResult<&str, DeviceEntry> {
 /// * The `port` value terminates at a newline or `}`, with surrounding whitespace trimmed.
 pub fn parse_device(input: &str) -> IResult<&str, DeviceDef> {
     let (input, _) = ws(input)?;
-    let (input, _) = tag("device")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Device.keyword())(input)?;
     let (input, _) = ws(input)?;
     let (input, name) = identifier(input)?;
     let (input, _) = ws(input)?;

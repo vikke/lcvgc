@@ -1,86 +1,45 @@
-use nom::{bytes::complete::tag, IResult};
+use nom::{bytes::complete::tag, combinator::map, IResult};
 
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
-use crate::ast::instrument::{CcMapping, InstrumentDef, InstrumentNote};
+use crate::ast::instrument::{CcMapping, InstrumentDef, InstrumentKeyword, InstrumentNote};
 use crate::ast::unresolved::UnresolvedVarRefs;
 use crate::ast::var::VarDef;
+use crate::ast::TopLevelKeyword;
 use crate::domain::channel::MidiChannel;
 use crate::parser::common::{
-    identifier, note_name, parse_u8, parse_u8_or_identifier, ws, ws1, Either,
+    identifier, keyword, note_name, parse_u8, parse_u8_or_identifier, ws, ws1, Either,
 };
 use crate::parser::var::parse_var;
 
-/// デバイス参照をパースする: `device <identifier>`
-/// Parse `device <identifier>`
-fn parse_device(input: &str) -> IResult<&str, &str> {
-    let (input, _) = tag("device")(input)?;
-    let (input, _) = ws1(input)?;
-    identifier(input)
+/// 数値または変数参照の値をパースし、対応するプロパティにする（§6 変数展開）
+/// Parse a numeric value or a variable reference into the matching property (§6 variable expansion)
+///
+/// # Arguments
+/// * `input` - 値の先頭から始まる入力 / Input starting at the value
+/// * `literal` - 数値から作るプロパティ / Property built from a number
+/// * `var_ref` - 変数名から作るプロパティ / Property built from a variable name
+fn parse_u8_property(
+    input: &str,
+    literal: fn(u8) -> InstrumentProperty,
+    var_ref: fn(String) -> InstrumentProperty,
+) -> IResult<&str, InstrumentProperty> {
+    map(parse_u8_or_identifier, |value| match value {
+        Either::Left(v) => literal(v),
+        Either::Right(r) => var_ref(r.to_string()),
+    })(input)
 }
 
-/// MIDIチャンネルをパースする: `channel <u8>` or `channel <var_ref>`（§6 変数展開）
-/// Parse `channel <u8>` or `channel <var_ref>` (§6 variable expansion)
-fn parse_channel(input: &str) -> IResult<&str, Either<u8, &str>> {
-    let (input, _) = tag("channel")(input)?;
-    let (input, _) = ws1(input)?;
-    parse_u8_or_identifier(input)
-}
-
-/// 通常ゲート値をパースする: `gate_normal <u8>` or `gate_normal <var_ref>`（§6 変数展開）
-/// Parse `gate_normal <u8>` or `gate_normal <var_ref>` (§6 variable expansion)
-fn parse_gate_normal(input: &str) -> IResult<&str, Either<u8, &str>> {
-    let (input, _) = tag("gate_normal")(input)?;
-    let (input, _) = ws1(input)?;
-    parse_u8_or_identifier(input)
-}
-
-/// スタッカートゲート値をパースする: `gate_staccato <u8>` or `gate_staccato <var_ref>`（§6 変数展開）
-/// Parse `gate_staccato <u8>` or `gate_staccato <var_ref>` (§6 variable expansion)
-fn parse_gate_staccato(input: &str) -> IResult<&str, Either<u8, &str>> {
-    let (input, _) = tag("gate_staccato")(input)?;
-    let (input, _) = ws1(input)?;
-    parse_u8_or_identifier(input)
-}
-
-/// 通常ベロシティをパースする: `velocity_normal <u8>` or `velocity_normal <var_ref>`（§6 変数展開）
-/// Parse `velocity_normal <u8>` or `velocity_normal <var_ref>` (§6 variable expansion)
-fn parse_velocity_normal(input: &str) -> IResult<&str, Either<u8, &str>> {
-    let (input, _) = tag("velocity_normal")(input)?;
-    let (input, _) = ws1(input)?;
-    parse_u8_or_identifier(input)
-}
-
-/// アクセントベロシティをパースする: `velocity_accent <u8>` or `velocity_accent <var_ref>`（§6 変数展開）
-/// Parse `velocity_accent <u8>` or `velocity_accent <var_ref>` (§6 variable expansion)
-fn parse_velocity_accent(input: &str) -> IResult<&str, Either<u8, &str>> {
-    let (input, _) = tag("velocity_accent")(input)?;
-    let (input, _) = ws1(input)?;
-    parse_u8_or_identifier(input)
-}
-
-/// ゴーストベロシティをパースする: `velocity_ghost <u8>` or `velocity_ghost <var_ref>`（§6 変数展開）
-/// Parse `velocity_ghost <u8>` or `velocity_ghost <var_ref>` (§6 variable expansion)
-fn parse_velocity_ghost(input: &str) -> IResult<&str, Either<u8, &str>> {
-    let (input, _) = tag("velocity_ghost")(input)?;
-    let (input, _) = ws1(input)?;
-    parse_u8_or_identifier(input)
-}
-
-/// ノート（音名＋オクターブ）をパースする: `note <note_name><octave>`
-/// Parse `note <note_name><octave>`
-fn parse_note(input: &str) -> IResult<&str, InstrumentNote> {
-    let (input, _) = tag("note")(input)?;
-    let (input, _) = ws1(input)?;
+/// ノートの値（音名＋オクターブ）をパースする: `<note_name><octave>`
+/// Parse the value of `note`: `<note_name><octave>`
+fn parse_note_value(input: &str) -> IResult<&str, InstrumentNote> {
     let (input, name) = note_name(input)?;
     let (input, octave) = parse_u8(input)?;
     Ok((input, InstrumentNote { name, octave }))
 }
 
-/// CCマッピングをパースする: `cc <alias> <cc_number|var_ref>`（§6 変数展開）
-/// Parse `cc <alias> <cc_number|var_ref>` (§6 variable expansion)
-fn parse_cc(input: &str) -> IResult<&str, InstrumentProperty> {
-    let (input, _) = tag("cc")(input)?;
-    let (input, _) = ws1(input)?;
+/// CCマッピングの値をパースする: `<alias> <cc_number|var_ref>`（§6 変数展開）
+/// Parse the value of `cc`: `<alias> <cc_number|var_ref>` (§6 variable expansion)
+fn parse_cc_value(input: &str) -> IResult<&str, InstrumentProperty> {
     let (input, alias) = identifier(input)?;
     let (input, _) = ws1(input)?;
     let (input, val) = parse_u8_or_identifier(input)?;
@@ -145,86 +104,89 @@ enum InstrumentProperty {
     Var(VarDef),
 }
 
+/// `var` 以外のプロパティ行を1つパースする: `<keyword> <value>`
+/// Parse a single property line other than `var`: `<keyword> <value>`
+///
+/// # Errors
+/// 未知の語、`var`、または値が不正な場合。位置は呼び出し側で揃える
+/// If the word is unknown or `var`, or the value is invalid. The caller
+/// normalizes the position
+fn parse_keyword_property(input: &str) -> IResult<&str, InstrumentProperty> {
+    let (value, key) = keyword::<InstrumentKeyword>(input)?;
+    let (value, _) = ws1(value)?;
+    match key {
+        InstrumentKeyword::Device => map(identifier, |dev| {
+            InstrumentProperty::Device(dev.to_string())
+        })(value),
+        InstrumentKeyword::Channel => parse_u8_property(
+            value,
+            InstrumentProperty::Channel,
+            InstrumentProperty::ChannelRef,
+        ),
+        InstrumentKeyword::Note => map(parse_note_value, InstrumentProperty::Note)(value),
+        InstrumentKeyword::GateNormal => parse_u8_property(
+            value,
+            InstrumentProperty::GateNormal,
+            InstrumentProperty::GateNormalRef,
+        ),
+        InstrumentKeyword::GateStaccato => parse_u8_property(
+            value,
+            InstrumentProperty::GateStaccato,
+            InstrumentProperty::GateStaccatoRef,
+        ),
+        InstrumentKeyword::VelocityNormal => parse_u8_property(
+            value,
+            InstrumentProperty::VelocityNormal,
+            InstrumentProperty::VelocityNormalRef,
+        ),
+        InstrumentKeyword::VelocityAccent => parse_u8_property(
+            value,
+            InstrumentProperty::VelocityAccent,
+            InstrumentProperty::VelocityAccentRef,
+        ),
+        InstrumentKeyword::VelocityGhost => parse_u8_property(
+            value,
+            InstrumentProperty::VelocityGhost,
+            InstrumentProperty::VelocityGhostRef,
+        ),
+        InstrumentKeyword::Cc => parse_cc_value(value),
+        // 正しい `var` 行は parse_property が先に読むので、ここに来るのは不正な行だけ
+        // parse_property reads valid `var` lines first, so only invalid ones reach here
+        InstrumentKeyword::Var => Err(property_error(input)),
+    }
+}
+
+/// プロパティ行の先頭を指すエラーを作る
+/// Build an error pointing at the start of a property line
+fn property_error(input: &str) -> nom::Err<nom::error::Error<&str>> {
+    nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Alt))
+}
+
 /// インストゥルメントプロパティ行を1つパースする
+///
+/// `var` は直後の空白が無くても読める（`varx = 1` は `var x = 1` と同じ）ので、
+/// 語単位で照合する他のプロパティより先に試す。
+///
 /// Parse a single instrument property line.
+///
+/// `var` needs no following whitespace (`varx = 1` equals `var x = 1`), so it is
+/// tried before the other properties, which are matched as whole words.
+///
+/// # Errors
+/// どの失敗も行の先頭を指す `nom::Err::Error` にする
+/// Every failure becomes a `nom::Err::Error` at the start of the line
 fn parse_property(input: &str) -> IResult<&str, InstrumentProperty> {
     if let Ok((rest, v)) = parse_var(input) {
         return Ok((rest, InstrumentProperty::Var(v)));
     }
-    if let Ok((rest, dev)) = parse_device(input) {
-        return Ok((rest, InstrumentProperty::Device(dev.to_string())));
-    }
-    if let Ok((rest, ch)) = parse_channel(input) {
-        return Ok((
-            rest,
-            match ch {
-                Either::Left(v) => InstrumentProperty::Channel(v),
-                Either::Right(r) => InstrumentProperty::ChannelRef(r.to_string()),
-            },
-        ));
-    }
-    if let Ok((rest, note)) = parse_note(input) {
-        return Ok((rest, InstrumentProperty::Note(note)));
-    }
-    if let Ok((rest, gn)) = parse_gate_normal(input) {
-        return Ok((
-            rest,
-            match gn {
-                Either::Left(v) => InstrumentProperty::GateNormal(v),
-                Either::Right(r) => InstrumentProperty::GateNormalRef(r.to_string()),
-            },
-        ));
-    }
-    if let Ok((rest, gs)) = parse_gate_staccato(input) {
-        return Ok((
-            rest,
-            match gs {
-                Either::Left(v) => InstrumentProperty::GateStaccato(v),
-                Either::Right(r) => InstrumentProperty::GateStaccatoRef(r.to_string()),
-            },
-        ));
-    }
-    if let Ok((rest, vn)) = parse_velocity_normal(input) {
-        return Ok((
-            rest,
-            match vn {
-                Either::Left(v) => InstrumentProperty::VelocityNormal(v),
-                Either::Right(r) => InstrumentProperty::VelocityNormalRef(r.to_string()),
-            },
-        ));
-    }
-    if let Ok((rest, va)) = parse_velocity_accent(input) {
-        return Ok((
-            rest,
-            match va {
-                Either::Left(v) => InstrumentProperty::VelocityAccent(v),
-                Either::Right(r) => InstrumentProperty::VelocityAccentRef(r.to_string()),
-            },
-        ));
-    }
-    if let Ok((rest, vg)) = parse_velocity_ghost(input) {
-        return Ok((
-            rest,
-            match vg {
-                Either::Left(v) => InstrumentProperty::VelocityGhost(v),
-                Either::Right(r) => InstrumentProperty::VelocityGhostRef(r.to_string()),
-            },
-        ));
-    }
-    if let Ok((rest, cc)) = parse_cc(input) {
-        return Ok((rest, cc));
-    }
-    Err(nom::Err::Error(nom::error::Error::new(
-        input,
-        nom::error::ErrorKind::Alt,
-    )))
+    parse_keyword_property(input).map_err(|_| property_error(input))
 }
 
 /// インストゥルメントブロック全体をパースする: `instrument <name> { ... }`
 /// Parse a full `instrument <name> { ... }` block.
 pub fn parse_instrument(input: &str) -> IResult<&str, InstrumentDef> {
     let (input, _) = ws(input)?;
-    let (input, _) = tag("instrument")(input)?;
+    let (input, _) = tag(TopLevelKeyword::Instrument.keyword())(input)?;
     let (input, _) = ws1(input)?;
     let (input, name) = identifier(input)?;
     let (input, _) = ws(input)?;
