@@ -39,8 +39,8 @@ generator … Independent from the layers above. Used by bin/lcvgc-gen (external
 
 ## When Adding or Changing a Keyword
 
-The spelling, reservedness, and description of a DSL keyword are written only in the
-enums declared with `keyword_enum!` (`ast/keyword.rs`) in `ast`. The parser, completion,
+The spelling, reservedness, and completion description of a DSL keyword are written only in
+the enums declared with `keyword_enum!` (`ast/keyword.rs`) in `ast`. The parser, completion,
 context detection, and the reserved-word check all derive from those enums.
 
 - There is one enum per context (`TopLevelKeyword`, `InstrumentKeyword`,
@@ -52,6 +52,11 @@ context detection, and the reserved-word check all derive from those enums.
   the other enums, as in `TopLevelKeyword::Tempo.keyword()`.
 - When you add a new enum, register it in `all_keywords()` in `ast/keyword.rs`. If you forget,
   its words do not become reserved, and this is not a compile error.
+- The descriptions and examples in the tutorial inserted into new `.cvg` files are separate
+  from the enums. Write them in `DOCS` (`SyntaxDoc`) of the `parser/*.rs` file that parses the
+  keyword. When you add a file to `parser/`, also register it in `SECTIONS` in
+  `lsp/tutorial.rs`. Tests in `lsp/tutorial.rs` catch both omissions, except when the same
+  spelling is already documented for another context.
 - Where completion lives depends on which environment holds the information. The daemon and
   nvim run in different environments, so include-path completion belongs to the plugin
   (lcvgc.nvim) and is not done in the daemon.
@@ -75,6 +80,7 @@ context detection, and the reserved-word check all derive from those enums.
 |---|---|
 | Note name/octave/chord type/MIDI channel | `domain/` |
 | DSL keyword spellings/reserved words/descriptions | `ast/keyword.rs` and the `*Keyword` enums in `ast/` |
+| Tutorial descriptions/examples | `DOCS` in `parser/*.rs` (assembled by `lsp/tutorial.rs`) |
 | DSL syntax tree definitions | `ast/` (centered on `clip_*.rs`) |
 | Interpreting text syntax | `parser/` (file layout maps 1:1 to ast) |
 | MIDI message/note/CC/gate | `midi/` |

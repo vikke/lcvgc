@@ -276,6 +276,7 @@ fn keyword_list(kind: KeywordList) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::keyword::all_keywords;
     use std::collections::BTreeSet;
 
     /// テスト用の構文ドキュメント / docs used by the tests
@@ -431,6 +432,86 @@ mod tests {
         for doc in SECTIONS.iter().flat_map(|s| s.docs.iter()) {
             assert!(seen.insert(doc.id), "duplicate SyntaxDoc id: {}", doc.id);
         }
+    }
+
+    /// 文中にキーワードが独立した語として出てくるか。`stop_all` の中の `stop` のような
+    /// 部分一致は数えない。`>>` のような記号は、そのまま含まれていればよい。
+    ///
+    /// Whether the keyword occurs in the text as a word of its own. A partial match such
+    /// as `stop` in `stop_all` does not count. Symbols such as `>>` only need to be
+    /// contained.
+    fn contains_keyword(text: &str, keyword: &str) -> bool {
+        let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if keyword.chars().all(is_word_char) {
+            text.split(|c| !is_word_char(c)).any(|w| w == keyword)
+        } else {
+            text.contains(keyword)
+        }
+    }
+
+    /// 構文ドキュメントがキーワードを紹介しているか。例文（`//` 以降を除く）か
+    /// キーワード一覧に出るか、日英両方の説明文に出ていればよい。英語の説明文だけでは、
+    /// 普通の単語としての `up` や `note` と区別できないので数えない。
+    ///
+    /// Whether the doc covers the keyword: in the example (ignoring `//` comments), in the
+    /// keyword list, or in both the Japanese and English descriptions. The English
+    /// description alone does not count, since `up` or `note` may be ordinary words there.
+    fn doc_covers(doc: &SyntaxDoc, keyword: &str) -> bool {
+        let in_example = doc
+            .example
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or_default())
+            .any(|l| contains_keyword(l, keyword));
+        let in_list = doc
+            .list
+            .is_some_and(|kind| keyword_list(kind).contains(&keyword));
+        let in_desc = |desc: &[&str]| desc.iter().any(|l| contains_keyword(l, keyword));
+        in_example || in_list || (in_desc(doc.desc_ja) && in_desc(doc.desc_en))
+    }
+
+    #[test]
+    fn contains_keyword_matches_whole_words_only() {
+        assert!(contains_keyword("play verse [loop]", "loop"));
+        assert!(contains_keyword("[>> bars 2]", ">>"));
+        assert!(!contains_keyword("stop_all", "stop"));
+        assert!(!contains_keyword("gate_normal 80", "normal"));
+        assert!(!contains_keyword("updown", "up"));
+    }
+
+    #[test]
+    fn doc_covers_ignores_comments_and_english_only_mentions() {
+        let doc = SyntaxDoc {
+            desc_ja: &["mute で消音する"],
+            desc_en: &["mute turns the volume up"],
+            example: "tempo 120 // stop",
+            ..LIVE
+        };
+        assert!(doc_covers(&doc, "tempo"));
+        assert!(doc_covers(&doc, "mute"));
+        assert!(!doc_covers(&doc, "stop"));
+        assert!(!doc_covers(&doc, "up"));
+        assert!(doc_covers(&LISTED, "dorian"));
+    }
+
+    /// `ast` の enum にキーワードを足して `DOCS` に書き忘れると失敗する。
+    /// Fails when a keyword is added to an `ast` enum but not to any `DOCS`.
+    #[test]
+    fn docs_cover_every_keyword() {
+        let missing: BTreeSet<&str> = all_keywords()
+            .into_iter()
+            .map(|(word, _)| word)
+            .filter(|word| {
+                !SECTIONS
+                    .iter()
+                    .flat_map(|s| s.docs)
+                    .any(|doc| doc_covers(doc, word))
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "チュートリアルに無いキーワードがあります。parser/*.rs の DOCS に説明か例文を足してください / \
+             keywords missing from the tutorial; add them to DOCS in parser/*.rs: {missing:?}"
+        );
     }
 
     #[test]

@@ -37,7 +37,7 @@ generator … 上記の層から独立。bin/lcvgc-gen が利用（外部フォ�
 
 ## キーワードを追加・変更するとき
 
-DSL のキーワードの綴り・予約語かどうか・説明文は、`ast` の `keyword_enum!`
+DSL のキーワードの綴り・予約語かどうか・補完に出す説明文は、`ast` の `keyword_enum!`
 （`ast/keyword.rs`）で宣言する enum にだけ書く。parser・補完・文脈判定・予約語の
 判定はすべてこの enum から導く。
 
@@ -50,6 +50,10 @@ DSL のキーワードの綴り・予約語かどうか・説明文は、`ast` �
   `TopLevelKeyword::Tempo.keyword()` のように参照する。
 - enum を新設したら `ast/keyword.rs` の `all_keywords()` に加える。加え忘れると予約語に
   ならず、コンパイルエラーにもならない。
+- 新規の `.cvg` に挿入されるチュートリアルの説明と例文は、enum とは別に、そのキーワードを
+  解釈する `parser/*.rs` の `DOCS`（`SyntaxDoc`）に書く。`parser/` にファイルを新設したら
+  `lsp/tutorial.rs` の `SECTIONS` にも登録する。書き忘れと登録漏れは `lsp/tutorial.rs` の
+  テストで検出されるが、同じ綴りが別の文脈で既に載っている場合は検出されない。
 - 補完の置き場所は、情報がどちらの環境にあるかで決める。daemon と nvim は実行環境が
   違うので、include パスの補完は plugin（lcvgc.nvim）が担当し、daemon では行わない。
 
@@ -71,6 +75,7 @@ DSL のキーワードの綴り・予約語かどうか・説明文は、`ast` �
 |---|---|
 | 音名/オクターブ/コード種別/MIDIチャンネル | `domain/` |
 | DSL キーワードの綴り・予約語・説明文 | `ast/keyword.rs` と `ast/` の各 `*Keyword` enum |
+| チュートリアルの説明・例文 | `parser/*.rs` の `DOCS`（組み立ては `lsp/tutorial.rs`） |
 | DSL 構文木の定義 | `ast/`（`clip_*.rs` が中心） |
 | テキスト構文の解釈 | `parser/`（ast と 1:1 のファイル構成） |
 | MIDI メッセージ/ノート/CC/ゲート | `midi/` |
