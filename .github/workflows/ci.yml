@@ -3,7 +3,7 @@ name: CI
 # CI と Release の一体化 workflow。
 #
 # - lint:      rustfmt + clippy
-# - build-and-test: 3 OS で release build + test を行い、archive を artifact に上げる
+# - build-and-test: 各 OS で release build + test を行い、archive を artifact に上げる
 # - release:   build-and-test 完了後に push なら走る。
 #              (a) 固定タグ `latest` の Release を **作り直す**
 #                  (delete → create) ことで created_at をビルド時刻に
@@ -64,10 +64,17 @@ jobs:
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
             bin_ext: ""
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            archive: tar.gz
-            bin_ext: ""
+          # macOS は一時停止中。GitHub の macOS arm64 マシンが不足していて、
+          # 割り当てられないまま打ち切られ、release job まで止まるため。
+          # 停止中は macOS 用バイナリも配布されない。戻すときは下の 4 行の
+          # コメントを外す。
+          # macOS is paused: GitHub is short of macOS arm64 runners, so jobs get
+          # cancelled before starting, which also blocks the release job. No macOS
+          # binary is published meanwhile. Uncomment the 4 lines below to restore.
+          # - os: macos-latest
+          #   target: aarch64-apple-darwin
+          #   archive: tar.gz
+          #   bin_ext: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
@@ -132,7 +139,7 @@ jobs:
           retention-days: 14
 
   # ------------------------------------------------------------------------
-  # 全 build-and-test (3 OS) が pass した上で push (PR ではない) の時だけ走る。
+  # 全 build-and-test (matrix の全 OS) が pass した上で push (PR ではない) の時だけ走る。
   # 固定タグ `latest` の Release を毎回再作成 + `nightly-<sha>` Release を
   # 追加発行 + 古い `nightly-*` を直近 NIGHTLY_KEEP 件残して prune する。
   #
@@ -147,7 +154,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 同 workflow run 内の build-and-test がアップロードした 3 archive を
+      # 同 workflow run 内の build-and-test がアップロードした archive を
       # 一括 download。run id はデフォルトで current run。
       # Downloads the archive artifacts uploaded by build-and-test in this
       # same workflow run.
