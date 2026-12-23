@@ -59,12 +59,12 @@ name = "parser_bench"
 harness = false
 
 # cargo-binstall のための metadata。
-# 1 人開発フェーズでは ci.yml が固定タグ `latest` の GitHub Release を毎 push
-# で上書きする運用。バージョン非依存の URL / archive 名にしてあるので、
+# 1 人開発フェーズでは ci.yml が固定タグ `latest` の GitHub Release を main
+# への push ごとに上書きする運用。バージョン非依存の URL / archive 名にしてあるので、
 # ユーザー側は `cargo binstall --git ... lcvgc --force` で常に最新が落ちる。
 #
 # Metadata for cargo-binstall. The CI workflow overwrites the `latest`
-# tag's GitHub Release on every push, so URLs / archive layout are kept
+# tag's GitHub Release on every push to main, so URLs / archive layout are kept
 # version-agnostic.
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/latest/{ name }-{ target }.{ archive-format }"

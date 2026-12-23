@@ -42,6 +42,7 @@ test-all: lint test ## lint + テスト
 test-scripts: ## scripts/ と .claude/hooks/ のシェルスクリプトのテスト
 	bash scripts/tests/test-check-docs.sh
 	bash scripts/tests/test-claude-hooks.sh
+	bash scripts/tests/test-is-main-head.sh
 
 ## ── ベンチマーク ────────────────────────────────────
 
