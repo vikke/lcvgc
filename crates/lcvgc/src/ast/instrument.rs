@@ -5,12 +5,6 @@ use crate::ast::TopLevelKeyword;
 use crate::domain::channel::MidiChannel;
 use crate::domain::pitch::NoteName;
 
-/// `velocity_normal` / `velocity_accent` / `velocity_ghost` を予約語にするか。
-/// 3 語をまとめて切り替えるため 1 か所で決める。
-/// Whether `velocity_normal` / `velocity_accent` / `velocity_ghost` are reserved.
-/// Decided in one place so that the three words switch together.
-const VELOCITY_KEYWORDS_RESERVED: bool = false;
-
 keyword_enum! {
     /// instrument 本体のキーワード（補完の表示順）
     /// Keywords in an instrument body, in completion order
@@ -35,17 +29,17 @@ keyword_enum! {
         /// 通常ベロシティ
         /// Normal velocity
         VelocityNormal => "velocity_normal",
-            reserved: VELOCITY_KEYWORDS_RESERVED,
+            reserved: true,
             "通常ベロシティ (0-127)";
         /// アクセントベロシティ
         /// Accent velocity
         VelocityAccent => "velocity_accent",
-            reserved: VELOCITY_KEYWORDS_RESERVED,
+            reserved: true,
             "アクセントベロシティ (0-127)";
         /// ゴーストベロシティ
         /// Ghost velocity
         VelocityGhost => "velocity_ghost",
-            reserved: VELOCITY_KEYWORDS_RESERVED,
+            reserved: true,
             "ゴーストベロシティ (0-127)";
         /// CC の別名の定義
         /// CC alias definition

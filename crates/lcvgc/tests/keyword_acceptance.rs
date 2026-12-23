@@ -1818,7 +1818,7 @@ fn recovery_points_missing_commands() {
 
 /// 変数名に使えない語。
 /// Words that cannot be used as variable names.
-const RESERVED: [&str; 30] = [
+const RESERVED: [&str; 33] = [
     "device",
     "instrument",
     "kit",
@@ -1839,6 +1839,9 @@ const RESERVED: [&str; 30] = [
     "note",
     "gate_normal",
     "gate_staccato",
+    "velocity_normal",
+    "velocity_accent",
+    "velocity_ghost",
     "cc",
     "use",
     "resolution",
@@ -1877,18 +1880,7 @@ fn reserved_words_are_rejected_as_variable_names() {
 #[test]
 fn non_reserved_words_are_accepted_as_variable_names() {
     for word in [
-        "velocity_normal",
-        "velocity_accent",
-        "velocity_ghost",
-        "up",
-        "down",
-        "updown",
-        "random",
-        "major",
-        "true",
-        "false",
-        "devices",
-        "Device",
+        "up", "down", "updown", "random", "major", "true", "false", "devices", "Device",
     ] {
         assert!(
             matches!(
