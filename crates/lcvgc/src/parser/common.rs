@@ -492,6 +492,72 @@ mod tests {
         assert!(!is_reserved("tr808"));
     }
 
+    /// 予約語が期待する 30 語と過不足なく一致し、重複も無い。
+    /// 期待値の重複は意図したもの（定義とは独立に書いたスナップショット）。
+    /// The reserved words are exactly the expected 30, without duplicates.
+    /// The list is duplicated on purpose: a snapshot independent of the definition.
+    #[test]
+    fn reserved_keywords_are_exactly_the_expected_30() {
+        let mut expected = [
+            "device",
+            "instrument",
+            "kit",
+            "clip",
+            "scene",
+            "session",
+            "include",
+            "tempo",
+            "play",
+            "stop",
+            "pause",
+            "resume",
+            "mute",
+            "unmute",
+            "var",
+            "port",
+            "channel",
+            "note",
+            "gate_normal",
+            "gate_staccato",
+            "cc",
+            "use",
+            "resolution",
+            "arp",
+            "bars",
+            "time",
+            "scale",
+            "repeat",
+            "loop",
+            "transport",
+        ];
+        expected.sort_unstable();
+        let mut actual: Vec<&str> = RESERVED_KEYWORDS.to_vec();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        assert!(expected.iter().all(|w| is_reserved(w)));
+    }
+
+    /// 予約していないキーワード（値の語彙、記号、velocity_*）は予約語と判定しない。
+    /// Keywords that are not reserved (values, symbols, velocity_*) are reported as such.
+    #[test]
+    fn non_reserved_keywords_are_not_reserved() {
+        for word in [
+            "velocity_normal",
+            "velocity_accent",
+            "velocity_ghost",
+            "up",
+            "down",
+            "updown",
+            "random",
+            "major",
+            "true",
+            "false",
+            ">>",
+        ] {
+            assert!(!is_reserved(word), "{word}");
+        }
+    }
+
     #[test]
     fn test_path_string() {
         assert_eq!(path_string("./setup.cvg\n"), Ok(("\n", "./setup.cvg")));
