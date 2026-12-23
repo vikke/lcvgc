@@ -1,3 +1,18 @@
+use crate::ast::keyword::keyword_enum;
+
+keyword_enum! {
+    /// ドラム clip 本体のキーワード（補完の表示順）
+    /// Keywords in a drum clip body, in completion order
+    pub enum DrumClipKeyword {
+        /// 使用する kit の参照
+        /// Reference to the kit to use
+        Use => "use", reserved: true, "ドラムキット参照";
+        /// 1 ステップの音価
+        /// Note value of one step
+        Resolution => "resolution", reserved: true, "ステップ解像度 (例: 16)";
+    }
+}
+
 /// ドラムステップシーケンサーパターンのヒットシンボル
 /// Hit symbol in a drum step sequencer pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,4 +44,17 @@ pub struct DrumRow {
     /// ステップごとの発音確率 0-100。`None`の場合は全ステップ100%
     /// Per-step firing probability 0-100. `None` means all steps are 100%.
     pub probability: Option<Vec<u8>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::keyword::assert_keywords;
+
+    /// 綴りと順序、綴りからの逆引きを確かめる。
+    /// Checks the spellings, their order, and the reverse lookup.
+    #[test]
+    fn drum_clip_keyword_spellings() {
+        assert_keywords::<DrumClipKeyword>(&["use", "resolution"]);
+    }
 }

@@ -1,85 +1,37 @@
+use crate::ast::keyword::keyword_enum;
 use crate::domain::pitch::NoteName;
 
-/// スケールの種類
-/// Scale type
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScaleType {
-    /// メジャー（長調）
-    /// Major
-    Major,
-    /// ナチュラルマイナー（自然短音階）
-    /// Natural minor
-    Minor,
-    /// ハーモニックマイナー（和声短音階）
-    /// Harmonic minor
-    HarmonicMinor,
-    /// メロディックマイナー（旋律短音階）
-    /// Melodic minor
-    MelodicMinor,
-    /// ドリアン
-    /// Dorian
-    Dorian,
-    /// フリジアン
-    /// Phrygian
-    Phrygian,
-    /// リディアン
-    /// Lydian
-    Lydian,
-    /// ミクソリディアン
-    /// Mixolydian
-    Mixolydian,
-    /// ロクリアン
-    /// Locrian
-    Locrian,
-}
-
-impl ScaleType {
-    /// 全スケール種別（宣言順）。パーサと補完で共用するキーワード表の唯一の定義元。
-    /// All scale types in declaration order. The single source of the keyword
-    /// table shared by the parser and completion.
-    pub const ALL: [ScaleType; 9] = [
-        ScaleType::Major,
-        ScaleType::Minor,
-        ScaleType::HarmonicMinor,
-        ScaleType::MelodicMinor,
-        ScaleType::Dorian,
-        ScaleType::Phrygian,
-        ScaleType::Lydian,
-        ScaleType::Mixolydian,
-        ScaleType::Locrian,
-    ];
-
-    /// DSL 上のキーワード表記を返す（例: `"harmonic_minor"`）。
-    /// Returns the DSL keyword spelling (e.g. `"harmonic_minor"`).
-    ///
-    /// # Returns
-    /// スケール種別キーワード
-    /// The scale type keyword
-    pub fn keyword(self) -> &'static str {
-        match self {
-            ScaleType::Major => "major",
-            ScaleType::Minor => "minor",
-            ScaleType::HarmonicMinor => "harmonic_minor",
-            ScaleType::MelodicMinor => "melodic_minor",
-            ScaleType::Dorian => "dorian",
-            ScaleType::Phrygian => "phrygian",
-            ScaleType::Lydian => "lydian",
-            ScaleType::Mixolydian => "mixolydian",
-            ScaleType::Locrian => "locrian",
-        }
-    }
-
-    /// キーワード文字列からスケール種別を引く。完全一致のみ受け付ける。
-    /// Looks up a scale type by its keyword. Only exact matches are accepted.
-    ///
-    /// # Arguments
-    /// * `keyword` - スケール種別キーワード（例: `"dorian"`） / Scale type keyword (e.g. `"dorian"`)
-    ///
-    /// # Returns
-    /// 一致する種別。未知のキーワードなら `None`
-    /// The matching type, or `None` for an unknown keyword
-    pub fn from_keyword(keyword: &str) -> Option<ScaleType> {
-        ScaleType::ALL.into_iter().find(|t| t.keyword() == keyword)
+keyword_enum! {
+    /// スケールの種類
+    /// Scale type
+    pub enum ScaleType {
+        /// メジャー（長調）
+        /// Major
+        Major => "major", reserved: false, "メジャー";
+        /// ナチュラルマイナー（自然短音階）
+        /// Natural minor
+        Minor => "minor", reserved: false, "ナチュラルマイナー";
+        /// ハーモニックマイナー（和声短音階）
+        /// Harmonic minor
+        HarmonicMinor => "harmonic_minor", reserved: false, "ハーモニックマイナー";
+        /// メロディックマイナー（旋律短音階）
+        /// Melodic minor
+        MelodicMinor => "melodic_minor", reserved: false, "メロディックマイナー";
+        /// ドリアン
+        /// Dorian
+        Dorian => "dorian", reserved: false, "ドリアン";
+        /// フリジアン
+        /// Phrygian
+        Phrygian => "phrygian", reserved: false, "フリジアン";
+        /// リディアン
+        /// Lydian
+        Lydian => "lydian", reserved: false, "リディアン";
+        /// ミクソリディアン
+        /// Mixolydian
+        Mixolydian => "mixolydian", reserved: false, "ミクソリディアン";
+        /// ロクリアン
+        /// Locrian
+        Locrian => "locrian", reserved: false, "ロクリアン";
     }
 }
 
