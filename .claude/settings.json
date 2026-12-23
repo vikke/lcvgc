@@ -38,8 +38,8 @@
           },
           {
             "type": "command",
-            "if": "Bash(*git*commit*)",
-            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/pre-commit-version-check.sh\""
+            "if": "Bash(*gh*pr*ready*)",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/pre-ready-version-check.sh\""
           }
         ]
       }

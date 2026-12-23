@@ -14,7 +14,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # テスト対象の hook / hooks under test
 DOC_HOOK="$ROOT/.claude/hooks/pre-commit-doc-check.sh"
-VERSION_HOOK="$ROOT/.claude/hooks/pre-commit-version-check.sh"
+VERSION_HOOK="$ROOT/.claude/hooks/pre-ready-version-check.sh"
 # 成功・失敗件数 / pass and fail counters
 PASS=0
 FAIL=0
@@ -101,12 +101,19 @@ assert_hook "cd で同じリポジトリ内に移る commit はチェックす�
 HOOK_CWD="$ROOT/../lcvgc.nvim" assert_hook "cwd が別リポジトリの commit はチェックしない" "$DOC_HOOK" "git commit -m x" 0 "" no DOC_CHECK_CMD="$STUB_NG"
 assert_hook "commit という単語を含むだけのコマンドは素通り" "$DOC_HOOK" "grep -n commit README.md" 0 "" no DOC_CHECK_CMD="$STUB_NG"
 
-# --- pre-commit-version-check.sh -------------------------------------------
+# --- pre-ready-version-check.sh --------------------------------------------
 
-assert_hook "version: commit 以外は何も出さない" "$VERSION_HOOK" "git status" 0 "" -
-assert_hook "version: commit 時はユーザー確認 (ask) を要求する" "$VERSION_HOOK" "git commit -m x" 0 '"permissionDecision": "ask"' -
-assert_hook "version: 理由に対象コンポーネントが含まれる" "$VERSION_HOOK" "git commit -m x" 0 "crates/lcvgc/Cargo.toml" -
-version_out="$(hook_input "git commit -m x" | bash "$VERSION_HOOK" 2>/dev/null)"
+assert_hook "version: gh pr ready 以外は何も出さない" "$VERSION_HOOK" "git status" 0 "" -
+assert_hook "version: git commit では何も出さない" "$VERSION_HOOK" "git commit --allow-empty -m x" 0 "" -
+assert_hook "version: draft PR の作成では何も出さない" "$VERSION_HOOK" "gh pr create --draft --title x" 0 "" -
+assert_hook "version: gh pr ready という語を含むだけなら何も出さない" "$VERSION_HOOK" "grep -n 'gh pr ready' CLAUDE.md" 0 "" -
+assert_hook "version: draft に戻す --undo では何も出さない" "$VERSION_HOOK" "gh pr ready 1 --undo" 0 "" -
+assert_hook "version: gh pr ready 時はユーザー確認 (ask) を要求する" "$VERSION_HOOK" "gh pr ready" 0 '"permissionDecision": "ask"' -
+assert_hook "version: PR 番号付きでも検出する" "$VERSION_HOOK" "gh pr ready 123" 0 '"permissionDecision": "ask"' -
+assert_hook "version: git push と連結した gh pr ready も検出する" "$VERSION_HOOK" "git push && gh pr ready" 0 '"permissionDecision": "ask"' -
+assert_hook "version: -R でリポジトリを指定しても検出する" "$VERSION_HOOK" "gh -R vikke/lcvgc pr ready 123" 0 '"permissionDecision": "ask"' -
+assert_hook "version: 理由に対象コンポーネントが含まれる" "$VERSION_HOOK" "gh pr ready" 0 "crates/lcvgc/Cargo.toml" -
+version_out="$(hook_input "gh pr ready" | bash "$VERSION_HOOK" 2>/dev/null)"
 if jq -e '.hookSpecificOutput.hookEventName == "PreToolUse"' <<<"$version_out" >/dev/null 2>&1; then
   echo "ok:   version: 出力が PreToolUse の JSON として妥当"
   PASS=$((PASS + 1))
