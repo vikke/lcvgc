@@ -10,6 +10,7 @@
 //! - 複数の文脈に出る語は、綴りの文字列を 1 か所だけに書き、他の enum からは
 //!   `TopLevelKeyword::Tempo.keyword()` のように委譲する
 //! - enum を新設したら `all_keywords` の列挙に加える
+//! - チュートリアルの説明か例文を、`parser/*.rs` の `DOCS` に足す（忘れるとテストが失敗する）
 //!
 //! Foundation of the DSL keyword definitions.
 //!
@@ -24,6 +25,8 @@
 //! - write the spelling literal of a word shared by several contexts only once
 //!   and delegate from the others, e.g. `TopLevelKeyword::Tempo.keyword()`
 //! - list a newly created enum in `all_keywords`
+//! - add a tutorial description or example to `DOCS` in `parser/*.rs` (a test fails if
+//!   it is missing)
 
 use std::sync::LazyLock;
 
@@ -199,7 +202,7 @@ fn entries<K: Keyword>() -> Vec<(&'static str, bool)> {
 /// # Returns
 /// 複数の文脈に出る語は、その数だけ重複して現れる
 /// Words shared by several contexts appear once per context
-fn all_keywords() -> Vec<(&'static str, bool)> {
+pub(crate) fn all_keywords() -> Vec<(&'static str, bool)> {
     [
         entries::<TopLevelKeyword>(),
         entries::<DeviceKeyword>(),
