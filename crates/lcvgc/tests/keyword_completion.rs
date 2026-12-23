@@ -182,13 +182,91 @@ fn positions_without_candidates() {
     );
 }
 
-/// kit 内の楽器の `{ }` では、囲むブロックを判別できずトップレベルの候補が出る。
-/// Inside the `{ }` of a kit instrument the enclosing block is not recognized,
-/// so the top-level candidates appear.
+/// kit 内の楽器の `{ }` では楽器のプロパティ。区切りは `,`・空白・改行のどれでもよい。
+/// Instrument properties inside the `{ }` of a kit instrument, whichever separator
+/// (`,`, whitespace or newline) is used.
 #[test]
-fn kit_instrument_body_falls_back_to_top_level() {
+fn kit_instrument_body() {
     assert_completion(
-        &["kit k {\n  bd { ch‸", "kit k {\n  bd {\n    ‸"],
+        &[
+            "kit k {\n  device d\n  bd { ‸",
+            "kit k {\n  bd {‸",
+            "kit k {\n  bd { ch‸",
+            "kit k {\n  bd {\n    ‸",
+            "kit k {\n  bd { channel 10, ‸",
+            "kit k {\n  bd { channel 10,‸",
+            "kit k {\n  bd { channel 10, no‸",
+            "kit k {\n  bd { channel 10 ‸",
+            "kit k {\n  bd {\n    channel 10\n    ‸",
+            // コメント内の語や括弧は判定に影響しない
+            // Words and braces in comments do not affect the result
+            "kit k {\n  bd {\n    channel 10 // see note\n    ‸",
+            "kit k {\n  bd {\n    channel 10, /* } note */ ‸",
+            // 1 行で書いた kit
+            // A kit written on a single line
+            "kit k { device d bd { ‸",
+            "kit k { device d bd { channel 10, note c2 } sd { ‸",
+            // カーソルより後が続いていてもよい
+            // Text may follow the cursor
+            "kit k {\n  device d\n  bd { ‸ }\n}\n",
+        ],
+        &keywords(&[
+            ("channel", "MIDIチャンネル (1-16)"),
+            ("note", "固定ノート (ドラム用)"),
+            ("gate_normal", "通常Gate比率 (%)"),
+            ("gate_staccato", "スタッカートGate比率 (%)"),
+            ("velocity_normal", "通常ベロシティ (0-127)"),
+            ("velocity_accent", "アクセントベロシティ (0-127)"),
+            ("velocity_ghost", "ゴーストベロシティ (0-127)"),
+        ]),
+    );
+}
+
+/// kit 内の楽器で数値を書く位置では候補を出さない。
+/// No candidates where a number is expected in a kit instrument.
+#[test]
+fn kit_instrument_number_has_no_candidates() {
+    assert_completion(
+        &[
+            "kit k {\n  bd { channel ‸",
+            "kit k {\n  bd { channel 1‸",
+            "kit k {\n  bd { channel 10, velocity_ghost ‸",
+        ],
+        &[],
+    );
+}
+
+/// kit 内の楽器の `note ` の後は、instrument の `note ` の後と同じ音名。
+/// After `note ` in a kit instrument, the same note names as in an instrument.
+#[test]
+fn kit_instrument_note_names() {
+    let expected = complete("instrument i {\n  note ‸");
+    assert!(!expected.is_empty());
+    assert_completion(
+        &[
+            "kit k {\n  bd { note ‸",
+            "kit k {\n  bd { channel 10, note c‸",
+        ],
+        &expected,
+    );
+}
+
+/// 閉じていないブロックの後に書き始めたブロックでも、直近のブロックの候補を出す。
+/// A block started after an unclosed one still gets its own candidates.
+#[test]
+fn block_after_unclosed_block() {
+    assert_completion(
+        &["device d {\n  port P\nkit k {\n  ‸"],
+        &keywords(&[("device", "MIDIデバイス参照")]),
+    );
+}
+
+/// kit を閉じた後はトップレベルの候補に戻る。
+/// Top-level candidates return after the kit is closed.
+#[test]
+fn top_level_after_kit() {
+    assert_completion(
+        &["kit k {\n  device d\n  bd { channel 10, note c2 }\n}\n‸"],
         &top_level(),
     );
 }
@@ -255,7 +333,14 @@ fn device_names_after_device() {
 #[test]
 fn kit_body() {
     assert_completion(
-        &["kit k {\n  ‸", "kit k {\n  de‸"],
+        &[
+            "kit k {\n  ‸",
+            "kit k {\n  de‸",
+            // 楽器の `{ }` を閉じた後
+            // After the `{ }` of an instrument is closed
+            "kit k {\n  device d\n  bd { channel 10, note c2 }\n  ‸",
+            "kit k {\n  device d\n  bd {\n    channel 10\n    note c2\n  }\n  ‸",
+        ],
         &keywords(&[("device", "MIDIデバイス参照")]),
     );
 }

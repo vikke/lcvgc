@@ -5,7 +5,7 @@ use crate::ast::clip_options::ClipOptionKeyword;
 use crate::ast::device::DeviceKeyword;
 use crate::ast::instrument::InstrumentKeyword;
 use crate::ast::keyword::Keyword;
-use crate::ast::kit::KitKeyword;
+use crate::ast::kit::{KitInstrumentKeyword, KitKeyword};
 use crate::ast::playback::PlayTargetKeyword;
 use crate::ast::scale::ScaleType;
 use crate::ast::scene::SceneKeyword;
@@ -31,7 +31,8 @@ pub enum CompletionContext {
     InstrumentBody,
     /// instrument 内 "device " の後: デバイス名を提案
     InstrumentAfterDevice,
-    /// instrument 内 "note " の後: ノート名を提案
+    /// instrument 内、または kit 内の楽器の "note " の後: ノート名を提案
+    /// After "note " in an instrument or a kit instrument: suggest note names
     InstrumentAfterNote,
     /// instrument 内 数値期待位置: 補完なし
     NumberExpected,
@@ -39,6 +40,9 @@ pub enum CompletionContext {
     KitBody,
     /// kit 内 "device " の後: デバイス名を提案
     KitAfterDevice,
+    /// kit 内の楽器の `{ }` でプロパティ名を書く位置
+    /// Where a property name is written inside the `{ }` of a kit instrument
+    KitInstrumentBody,
     /// clip ブロック内の **行頭** (pitched): 楽器名のみを提案する。
     ///
     /// pitched clip の各行は `INSTRUMENT_NAME <element>*` という構造で、
@@ -118,67 +122,140 @@ pub enum CompletionContext {
     AfterArpComma,
 }
 
-/// ソーステキスト内の指定オフセットまでの brace depth と
-/// 最後の開きブレースの位置を算出する。
-/// コメント（行コメント `//` とブロックコメント `/* */`）をスキップする。
-pub fn brace_depth_at(source: &str, offset: usize) -> (i32, Option<usize>) {
-    let bytes = source.as_bytes();
-    let end = offset.min(bytes.len());
-    let mut depth = 0i32;
-    let mut last_open = None;
-    let mut i = 0;
-    while i < end {
-        if i + 1 < end && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            // 行コメント: 改行までスキップ
-            while i < end && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < end && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            // ブロックコメント: 閉じ */ までスキップ（ネスト対応）
+/// 位置 `start` から始まるコメントの終わりを返す
+///
+/// 行コメント `//` は改行の手前まで、ブロックコメント `/* */` は閉じ記号の後まで
+/// （ネスト対応）。閉じていないブロックコメントは末尾まで続くとみなす。
+///
+/// Returns the end of the comment starting at `start`: before the newline for `//`,
+/// after the terminator for (nestable) `/* */`. An unterminated block comment runs
+/// to the end of the text.
+///
+/// # Arguments
+/// * `bytes` - 対象のテキスト / Text to scan
+/// * `start` - 調べる位置 / Position to examine
+///
+/// # Returns
+/// コメントの直後の位置。コメントでなければ `None`
+/// The position right after the comment, or `None` if no comment starts there
+fn comment_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let rest = &bytes[start..];
+    if rest.starts_with(b"//") {
+        let len = rest.iter().position(|&b| b == b'\n');
+        return Some(len.map_or(bytes.len(), |n| start + n));
+    }
+    if !rest.starts_with(b"/*") {
+        return None;
+    }
+    let mut i = start + 2;
+    let mut depth = 1u32;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"/*") {
+            depth += 1;
             i += 2;
-            let mut cdepth = 1u32;
-            while i + 1 < end && cdepth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    cdepth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    cdepth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+        } else if bytes[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return Some(i);
             }
-            continue;
-        }
-        if i < end && bytes[i] == b'"' {
-            // 文字列リテラル内のブレースはスキップ
+        } else {
             i += 1;
-            while i < end && bytes[i] != b'"' {
-                if bytes[i] == b'\\' {
-                    i += 1; // エスケープ
-                }
-                i += 1;
-            }
-            if i < end {
-                i += 1; // 閉じ " をスキップ
-            }
+        }
+    }
+    Some(bytes.len())
+}
+
+/// 位置 `start` から始まる文字列リテラルの終わりを返す
+///
+/// 閉じていない文字列リテラルは末尾まで続くとみなす。
+///
+/// Returns the end of the string literal starting at `start`. An unterminated
+/// literal runs to the end of the text.
+///
+/// # Arguments
+/// * `bytes` - 対象のテキスト / Text to scan
+/// * `start` - 調べる位置 / Position to examine
+///
+/// # Returns
+/// 閉じ `"` の直後の位置。文字列リテラルでなければ `None`
+/// The position right after the closing `"`, or `None` if no literal starts there
+fn string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes[start] != b'"' {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some(i + 1),
+            b'\\' => i += 2, // エスケープ / escape
+            _ => i += 1,
+        }
+    }
+    Some(bytes.len())
+}
+
+/// 指定オフセットの時点で閉じていない `{` の位置を、外側から順に返す
+///
+/// コメントと文字列リテラルの中の括弧は数えない。対応する `{` の無い `}` は無視する。
+///
+/// Returns the positions of the `{` still open at the offset, outermost first.
+/// Braces in comments and string literals are not counted, and a `}` without a
+/// matching `{` is ignored.
+///
+/// # Arguments
+/// * `source` - ソース全体 / Whole source
+/// * `offset` - カーソルのバイト位置 / Byte offset of the cursor
+///
+/// # Returns
+/// 閉じていない `{` の位置。ブロックの外なら空
+/// Positions of the open braces; empty outside any block
+pub fn open_braces_at(source: &str, offset: usize) -> Vec<usize> {
+    let bytes = &source.as_bytes()[..offset.min(source.len())];
+    let mut open = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = comment_end(bytes, i).or_else(|| string_end(bytes, i)) {
+            i = end;
             continue;
         }
         match bytes[i] {
-            b'{' => {
-                depth += 1;
-                last_open = Some(i);
-            }
+            b'{' => open.push(i),
             b'}' => {
-                depth -= 1;
+                open.pop();
             }
             _ => {}
         }
         i += 1;
     }
-    (depth, last_open)
+    open
+}
+
+/// コメントを空白 1 個に置き換えた文字列を返す
+/// Returns the text with each comment replaced by one space
+///
+/// # Arguments
+/// * `text` - 文字列リテラルを含まないテキスト / Text without string literals
+///
+/// # Returns
+/// コメントを除いたテキスト / The text without comments
+fn strip_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut stripped = String::with_capacity(text.len());
+    let mut code_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = comment_end(bytes, i) {
+            stripped.push_str(&text[code_start..i]);
+            stripped.push(' ');
+            code_start = end;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    stripped.push_str(&text[code_start..]);
+    stripped
 }
 
 /// 行頭の「キーワード + 半角空白」を読み、キーワードと残りに分ける
@@ -212,36 +289,76 @@ fn leading_keyword<K: Keyword>(text: &str) -> Option<K> {
     split_keyword(text).map(|(keyword, _)| keyword)
 }
 
-/// 最後の開きブレース位置からブロックキーワードを特定する
+/// `{` の直前に書かれたブロックのキーワードを返す
 ///
-/// Finds the keyword that leads the line of the opening brace.
+/// ヘッダは `{` と同じ行の、直前の `{` / `}` より後の部分。clip のオプション `[...]` は除く。
+/// `キーワード 名前` の形だけをブロックのヘッダとみなし（名前は省略可）、kit 内の楽器の
+/// `bd {` や、1 行で書いた kit の `device d bd {` は対象にしない。
+///
+/// Returns the keyword of the block opened by the brace. The header is the part of
+/// the brace line after any preceding `{` / `}`, without clip options `[...]`. Only
+/// `keyword name` (the name may be missing) counts, so a kit instrument such as
+/// `bd {`, or `device d bd {` in a single-line kit, does not.
 ///
 /// # Arguments
 /// * `source` - ソース全体 / Whole source
 /// * `brace_pos` - `{` の位置 / Position of `{`
 ///
 /// # Returns
-/// ブレースのある行の先頭語。トップレベルのキーワードでなければ `None`。
+/// ブロックのキーワード。ブロックのヘッダでなければ `None`。
 /// 本体を持たないキーワード（`tempo` など）もそのまま返す
-/// The first word of the brace line, or `None` if it is not a top-level keyword.
+/// The block keyword, or `None` if this is not a block header.
 /// Keywords without a body (such as `tempo`) are returned as is
 pub fn find_enclosing_block_keyword(source: &str, brace_pos: usize) -> Option<TopLevelKeyword> {
-    let before = &source[..brace_pos];
-    let trimmed = before.trim_end();
-    // ブレースの前は "keyword name" or "keyword name [options...]"
-    // まず ] をスキップ（clip options）
-    let trimmed = if trimmed.ends_with(']') {
-        let bracket_start = trimmed.rfind('[')?;
-        trimmed[..bracket_start].trim_end()
-    } else {
-        trimmed
-    };
-    // "keyword name" の keyword 部分を抽出
-    // 最後の行を取得
-    let last_line = trimmed.lines().last()?.trim();
-    // 最初の単語がキーワード
-    let first_word = last_line.split_whitespace().next()?;
-    TopLevelKeyword::from_keyword(first_word)
+    let mut before = source[..brace_pos].trim_end();
+    while before.ends_with(']') {
+        before = before[..before.rfind('[')?].trim_end();
+    }
+    let header = before.rsplit(['\n', '{', '}']).next()?;
+    let mut words = header.split_whitespace();
+    let keyword = TopLevelKeyword::from_keyword(words.next()?)?;
+    let _name = words.next();
+    words.next().is_none().then_some(keyword)
+}
+
+/// カーソルを囲むトップレベルのブロック
+/// The top-level block enclosing the cursor
+struct EnclosingBlock {
+    /// ブロックのキーワード
+    /// Keyword of the block
+    keyword: TopLevelKeyword,
+    /// ブロックを開く `{` の位置
+    /// Position of the `{` opening the block
+    brace_pos: usize,
+    /// ブロックの中でさらに開いている `{` のうち、最も内側の位置（kit 内の楽器など）
+    /// Innermost `{` still open inside the block, such as that of a kit instrument
+    nested_brace_pos: Option<usize>,
+}
+
+/// カーソルを囲むトップレベルのブロックを探す
+///
+/// 内側から順に見るので、前のブロックが閉じていなくても、書いている途中のブロックが見つかる。
+///
+/// Finds the top-level block enclosing the cursor. The search goes from the inside
+/// out, so the block being written is found even if an earlier one is unclosed.
+///
+/// # Arguments
+/// * `source` - ソース全体 / Whole source
+/// * `open_braces` - 閉じていない `{` の位置（外側から順）/ Open braces, outermost first
+///
+/// # Returns
+/// 囲むブロック。見つからなければ `None` / The enclosing block, or `None`
+fn find_enclosing_block(source: &str, open_braces: &[usize]) -> Option<EnclosingBlock> {
+    let (index, keyword) = open_braces
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, &pos)| Some((i, find_enclosing_block_keyword(source, pos)?)))?;
+    Some(EnclosingBlock {
+        keyword,
+        brace_pos: open_braces[index],
+        nested_brace_pos: open_braces[index + 1..].last().copied(),
+    })
 }
 
 /// カーソル位置の行テキスト（行頭からカーソルまで）を取得する
@@ -260,45 +377,41 @@ pub fn clip_has_use(source: &str, brace_pos: usize, cursor_offset: usize) -> boo
 
 /// カーソル位置の補完コンテキストを判定する
 pub fn determine_completion_context(source: &str, offset: usize) -> CompletionContext {
-    let (depth, last_open) = brace_depth_at(source, offset);
-    let line = line_text_to_cursor(source, offset);
-    let trimmed = line.trim_start();
+    let open_braces = open_braces_at(source, offset);
+    let trimmed = line_text_to_cursor(source, offset).trim_start();
 
     // トップレベル（ブレース外）
-    if depth <= 0 {
+    // Top level, outside any brace
+    if open_braces.is_empty() {
         return determine_toplevel_context(trimmed);
     }
 
-    // ブロック内
-    let brace_pos = match last_open {
-        Some(p) => p,
-        None => return CompletionContext::TopLevel,
+    let Some(block) = find_enclosing_block(source, &open_braces) else {
+        return CompletionContext::TopLevel;
     };
 
-    let block_kw = find_enclosing_block_keyword(source, brace_pos);
-
-    match block_kw {
-        Some(TopLevelKeyword::Device) => determine_device_context(trimmed),
-        Some(TopLevelKeyword::Instrument) => determine_instrument_context(trimmed),
-        Some(TopLevelKeyword::Kit) => determine_kit_context(trimmed, depth),
-        Some(TopLevelKeyword::Clip) => determine_clip_context(trimmed, source, brace_pos, offset),
-        Some(TopLevelKeyword::Scene) => determine_scene_context(trimmed),
-        Some(TopLevelKeyword::Session) => determine_session_context(trimmed),
+    match block.keyword {
+        TopLevelKeyword::Device => determine_device_context(trimmed),
+        TopLevelKeyword::Instrument => determine_instrument_context(trimmed),
+        TopLevelKeyword::Kit => match block.nested_brace_pos {
+            Some(pos) => determine_kit_instrument_context(&source[pos + 1..offset]),
+            None => determine_kit_context(trimmed),
+        },
+        TopLevelKeyword::Clip => determine_clip_context(trimmed, source, block.brace_pos, offset),
+        TopLevelKeyword::Scene => determine_scene_context(trimmed),
+        TopLevelKeyword::Session => determine_session_context(trimmed),
         // `{ }` の本体を持たないキーワード
         // Keywords without a `{ }` body
-        Some(
-            TopLevelKeyword::Tempo
-            | TopLevelKeyword::Scale
-            | TopLevelKeyword::Var
-            | TopLevelKeyword::Include
-            | TopLevelKeyword::Play
-            | TopLevelKeyword::Stop
-            | TopLevelKeyword::Pause
-            | TopLevelKeyword::Resume
-            | TopLevelKeyword::Mute
-            | TopLevelKeyword::Unmute,
-        )
-        | None => CompletionContext::TopLevel,
+        TopLevelKeyword::Tempo
+        | TopLevelKeyword::Scale
+        | TopLevelKeyword::Var
+        | TopLevelKeyword::Include
+        | TopLevelKeyword::Play
+        | TopLevelKeyword::Stop
+        | TopLevelKeyword::Pause
+        | TopLevelKeyword::Resume
+        | TopLevelKeyword::Mute
+        | TopLevelKeyword::Unmute => CompletionContext::TopLevel,
     }
 }
 
@@ -419,18 +532,57 @@ fn determine_instrument_context(trimmed: &str) -> CompletionContext {
     }
 }
 
-/// kit ブロック内のコンテキストを判定する
-fn determine_kit_context(trimmed: &str, depth: i32) -> CompletionContext {
-    if trimmed.is_empty() {
-        return CompletionContext::KitBody;
-    }
-    // depth > 1 の場合、kit 内の楽器定義ブロック ({ channel N, note X }) 内
-    if depth > 1 {
-        return CompletionContext::NumberExpected;
-    }
+/// kit 本体（楽器の `{ }` の外）のコンテキストを判定する
+///
+/// Determines the context in a kit body, outside the `{ }` of its instruments.
+///
+/// # Arguments
+/// * `trimmed` - 行頭の空白を除いた、カーソルまでの行テキスト
+///   / Line text up to the cursor without leading whitespace
+///
+/// # Returns
+/// 判定された `CompletionContext` / The determined context
+fn determine_kit_context(trimmed: &str) -> CompletionContext {
     match leading_keyword(trimmed) {
         Some(KitKeyword::Device) => CompletionContext::KitAfterDevice,
         None => CompletionContext::KitBody,
+    }
+}
+
+/// kit 内の楽器の `{ }` のコンテキストを判定する
+///
+/// プロパティは 1 行に並べて書けるので、行頭ではなく、直前の `{` か `,` より後で
+/// 最後に書き終えた語から判定する。それがキーワードなら値を、そうでなければ
+/// 次のキーワードを書く位置とみなす。
+///
+/// Determines the context inside the `{ }` of a kit instrument. Properties may share
+/// a line, so the last completed word after the preceding `{` or `,` decides, not the
+/// line start: after a keyword its value is expected, otherwise the next keyword.
+///
+/// # Arguments
+/// * `body` - `{` の直後からカーソルまでのテキスト / Text from after `{` to the cursor
+///
+/// # Returns
+/// 判定された `CompletionContext` / The determined context
+fn determine_kit_instrument_context(body: &str) -> CompletionContext {
+    let body = strip_comments(body);
+    let property = body.rsplit(',').next().unwrap_or_default();
+    // 最後の空白より後は入力中の語 / The word after the last whitespace is being typed
+    let completed = property
+        .rfind(char::is_whitespace)
+        .map_or("", |end| &property[..end]);
+    let last_word = completed.split_whitespace().next_back();
+    match last_word.and_then(KitInstrumentKeyword::from_keyword) {
+        Some(KitInstrumentKeyword::Note) => CompletionContext::InstrumentAfterNote,
+        Some(
+            KitInstrumentKeyword::Channel
+            | KitInstrumentKeyword::GateNormal
+            | KitInstrumentKeyword::GateStaccato
+            | KitInstrumentKeyword::VelocityNormal
+            | KitInstrumentKeyword::VelocityAccent
+            | KitInstrumentKeyword::VelocityGhost,
+        ) => CompletionContext::NumberExpected,
+        None => CompletionContext::KitInstrumentBody,
     }
 }
 
@@ -740,6 +892,8 @@ pub fn build_completion_items(ctx: &CompletionContext, registry: &Registry) -> V
 
         CompletionContext::KitAfterDevice => device_name_completions(registry),
 
+        CompletionContext::KitInstrumentBody => CompletionProvider::kit_instrument_completions(),
+
         CompletionContext::PitchedClipLineStart { .. } => {
             // 行頭は instrument 名だけが書ける位置。音名/コードは出さない。
             // Only instrument names are valid here; note names and chord names
@@ -943,49 +1097,76 @@ mod tests {
         assert_eq!(col, 0);
     }
 
-    // --- brace_depth_at tests ---
+    // --- open_braces_at tests ---
 
     #[test]
-    fn brace_depth_no_braces() {
-        let (depth, last) = brace_depth_at("tempo 120", 9);
-        assert_eq!(depth, 0);
-        assert!(last.is_none());
+    fn open_braces_no_braces() {
+        assert!(open_braces_at("tempo 120", 9).is_empty());
     }
 
     #[test]
-    fn brace_depth_inside_block() {
+    fn open_braces_inside_block() {
         let src = "device synth {\n  port \"IAC\"\n}";
-        let (depth, last) = brace_depth_at(src, 20); // inside block
-        assert_eq!(depth, 1);
-        assert_eq!(last, Some(13));
+        assert_eq!(open_braces_at(src, 20), [13]);
     }
 
     #[test]
-    fn brace_depth_after_block() {
+    fn open_braces_after_block() {
         let src = "device synth {\n  port \"IAC\"\n}";
-        let (depth, _) = brace_depth_at(src, src.len());
-        assert_eq!(depth, 0);
+        assert!(open_braces_at(src, src.len()).is_empty());
+    }
+
+    /// 内側の `{ }` を閉じると、外側の `{` だけが残る。
+    /// Closing the inner `{ }` leaves only the outer `{`.
+    #[test]
+    fn open_braces_nested() {
+        let src = "kit k { bd { } ";
+        assert_eq!(open_braces_at(src, 12), [6, 11]);
+        assert_eq!(open_braces_at(src, src.len()), [6]);
+    }
+
+    /// 対応する `{` の無い `}` は、後のブロックに影響しない。
+    /// An unmatched `}` does not affect later blocks.
+    #[test]
+    fn open_braces_ignores_unmatched_close() {
+        assert_eq!(open_braces_at("}\nkit k { ", 10), [8]);
     }
 
     #[test]
-    fn brace_depth_skips_line_comment() {
+    fn open_braces_skips_line_comment() {
         let src = "// {\ndevice synth {\n}";
-        let (depth, _) = brace_depth_at(src, src.len());
-        assert_eq!(depth, 0);
+        assert!(open_braces_at(src, src.len()).is_empty());
     }
 
     #[test]
-    fn brace_depth_skips_block_comment() {
-        let src = "/* { */ device synth {\n}";
-        let (depth, _) = brace_depth_at(src, src.len());
-        assert_eq!(depth, 0);
+    fn open_braces_skips_block_comment() {
+        let src = "/* { /* { */ { */ device synth {\n}";
+        assert!(open_braces_at(src, src.len()).is_empty());
     }
 
     #[test]
-    fn brace_depth_skips_string() {
+    fn open_braces_skips_string() {
         let src = "device synth {\n  port \"{}\"\n}";
-        let (depth, _) = brace_depth_at(src, src.len());
-        assert_eq!(depth, 0);
+        assert!(open_braces_at(src, src.len()).is_empty());
+    }
+
+    /// 閉じていないコメントや文字列は末尾まで続く。
+    /// Unterminated comments and strings run to the end.
+    #[test]
+    fn open_braces_unterminated_comment_and_string() {
+        for src in ["/* あ{", "\"あ{", "\"\\"] {
+            assert!(open_braces_at(src, src.len()).is_empty(), "{src}");
+        }
+    }
+
+    // --- strip_comments tests ---
+
+    /// コメントは空白になり、改行と日本語は残る。
+    /// Comments become a space; newlines and non-ASCII text are kept.
+    #[test]
+    fn strip_comments_replaces_with_space() {
+        assert_eq!(strip_comments("a // 音\nb /* 高 */ c"), "a  \nb   c");
+        assert_eq!(strip_comments("音 /* 閉じない"), "音  ");
     }
 
     // --- find_enclosing_block_keyword tests ---
@@ -1024,6 +1205,35 @@ mod tests {
             find_enclosing_block_keyword(src, 13),
             Some(TopLevelKeyword::Session)
         );
+    }
+
+    #[test]
+    fn find_block_keyword_clip_with_multiple_options() {
+        let src = "clip bass_a [bars 1] [scale c_minor] {";
+        assert_eq!(
+            find_enclosing_block_keyword(src, src.len() - 1),
+            Some(TopLevelKeyword::Clip)
+        );
+    }
+
+    /// 前のブロックと同じ行に書いたブロックも判別できる。
+    /// A block on the same line as the previous one is recognized.
+    #[test]
+    fn find_block_keyword_after_closed_block_on_same_line() {
+        let src = "scene a { x } session main {";
+        assert_eq!(
+            find_enclosing_block_keyword(src, src.len() - 1),
+            Some(TopLevelKeyword::Session)
+        );
+    }
+
+    /// kit 内の楽器の `{` はブロックのヘッダではない。
+    /// The `{` of a kit instrument is not a block header.
+    #[test]
+    fn find_block_keyword_kit_instrument_is_none() {
+        for src in ["kit k {\n  bd {", "kit k { device d bd {"] {
+            assert_eq!(find_enclosing_block_keyword(src, src.len() - 1), None);
+        }
     }
 
     // --- determine_completion_context tests ---
