@@ -9,7 +9,7 @@ use crate::ast::clip_drum::DrumClipKeyword;
 use crate::ast::clip_options::{ClipOptionKeyword, OctaveShiftToken};
 use crate::ast::device::DeviceKeyword;
 use crate::ast::instrument::{InstrumentDef, InstrumentKeyword};
-use crate::ast::kit::KitKeyword;
+use crate::ast::kit::{KitInstrumentKeyword, KitKeyword};
 use crate::ast::playback::{PlayTargetKeyword, RepeatKeyword};
 use crate::ast::scale::ScaleType;
 use crate::ast::scene::SceneKeyword;
@@ -360,6 +360,19 @@ impl CompletionProvider {
     /// kit ブロック内のキーワード（`device`）
     pub fn kit_body_completions() -> Vec<CompletionItem> {
         KitKeyword::ALL
+            .iter()
+            .map(|k| keyword_item(k.keyword(), Some(k.description())))
+            .collect()
+    }
+
+    /// kit 内の楽器の `{ }` で有効なキーワード補完候補を返す
+    /// Returns the keyword completions valid inside the `{ }` of a kit instrument
+    ///
+    /// # Returns
+    /// 楽器のプロパティのキーワード（`channel`、`note` など）
+    /// Property keywords of an instrument, such as `channel` and `note`
+    pub fn kit_instrument_completions() -> Vec<CompletionItem> {
+        KitInstrumentKeyword::ALL
             .iter()
             .map(|k| keyword_item(k.keyword(), Some(k.description())))
             .collect()
