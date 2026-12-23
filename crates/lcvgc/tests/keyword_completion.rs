@@ -3,15 +3,13 @@
 //! カーソル位置の文脈判定（`determine_completion_context`）と候補の生成
 //! （`build_completion_items`）を通した結果を、(label, detail, kind, sort_text) の並びで
 //! 固定する。内部の `CompletionContext` の形には依存しない。
-//! `手順2-Dで変更` と注記した箇所は現状の値で、後の手順で意図して変える。
 //!
 //! Tests pinning the keyword completion output.
 //!
 //! They pin the ordered (label, detail, kind, sort_text) list obtained through
 //! context detection (`determine_completion_context`) and item generation
 //! (`build_completion_items`), without depending on the shape of the internal
-//! `CompletionContext`. Places marked `changes in step 2-D` hold the current
-//! values and will be changed on purpose in a later step.
+//! `CompletionContext`.
 
 use lcvgc::engine::registry::Registry;
 use lcvgc::lsp::completion::CompletionKind::{self, Identifier, Keyword};
@@ -63,6 +61,8 @@ const TOP_LEVEL: [&str; 16] = [
 const BARS: (&str, &str) = ("bars", "小節数");
 const TIME: (&str, &str) = ("time", "拍子 (例: 3/4)");
 const SCALE: (&str, &str) = ("scale", "スケール指定");
+const OCTAVE_UP: (&str, &str) = (">>", "1オクターブ上げる");
+const OCTAVE_DOWN: (&str, &str) = ("<<", "1オクターブ下げる");
 
 /// カーソル印を含むソースの、カーソル位置での補完候補を返す。
 /// Returns the completion items at the cursor marker in the source.
@@ -73,11 +73,24 @@ const SCALE: (&str, &str) = ("scale", "スケール指定");
 /// # Returns
 /// 表示順の補完候補 / Completion items in display order
 fn complete(marked: &str) -> Vec<Item> {
+    complete_with(DEFINITIONS, marked)
+}
+
+/// 指定した定義を登録した状態で、カーソル位置での補完候補を返す。
+/// Returns the completion items at the cursor with the given definitions registered.
+///
+/// # Arguments
+/// * `definitions` - レジストリに登録する DSL / DSL source to register
+/// * `marked` - `CURSOR` をちょうど 1 つ含む DSL ソース / DSL source with exactly one `CURSOR`
+///
+/// # Returns
+/// 表示順の補完候補 / Completion items in display order
+fn complete_with(definitions: &str, marked: &str) -> Vec<Item> {
     let offset = marked.find(CURSOR).expect("cursor marker");
     let source = marked.replace(CURSOR, "");
 
     let mut registry = Registry::new();
-    for block in parse_source(DEFINITIONS).expect("definitions parse").1 {
+    for block in parse_source(definitions).expect("definitions parse").1 {
         registry.register_block(block);
     }
 
@@ -311,18 +324,71 @@ fn play_targets() {
     );
 }
 
-/// `stop ` の後は、現状では clip 名。
-/// Clip names currently follow `stop `.
+/// `stop ` の後は scene 名と session 名（clip 名は対象外）。
+/// Scene and session names follow `stop `; clip names are not valid targets.
 #[test]
 fn stop_targets() {
-    assert_completion(&["stop ‸"], &[item(("my_clip", "clip"), Identifier)]);
+    assert_completion(
+        &["stop ‸", "stop my‸"],
+        &[
+            item(("my_scene", "scene"), Identifier),
+            item(("my_session", "session"), Identifier),
+        ],
+    );
 }
 
-/// `手順2-Dで変更`: 現状はトップレベルのキーワードを出す。
-/// `changes in step 2-D`: currently yields the top-level keywords.
+/// `mute ` / `unmute ` の後は clip 名。
+/// Clip names follow `mute ` / `unmute `.
 #[test]
-fn mute_and_pause_targets() {
-    assert_completion(&["mute ‸", "unmute ‸", "pause ‸", "resume ‸"], &top_level());
+fn mute_targets() {
+    assert_completion(
+        &["mute ‸", "unmute ‸", "mute my‸"],
+        &[item(("my_clip", "clip"), Identifier)],
+    );
+}
+
+/// `pause ` / `resume ` の後は scene 名、session 名、clip 名。
+/// Scene, session, and clip names follow `pause ` / `resume `.
+#[test]
+fn pause_targets() {
+    assert_completion(
+        &["pause ‸", "resume ‸", "pause my‸"],
+        &[
+            item(("my_scene", "scene"), Identifier),
+            item(("my_session", "session"), Identifier),
+            item(("my_clip", "clip"), Identifier),
+        ],
+    );
+}
+
+/// 空白を書く前は、まだコマンド名の補完としてトップレベルの候補を出す。
+/// Without a following space, the command name itself is still being completed.
+#[test]
+fn playback_commands_without_space() {
+    assert_completion(
+        &["stop‸", "pause‸", "resume‸", "mute‸", "unmute‸"],
+        &top_level(),
+    );
+}
+
+/// scene / session / clip が同じ名前でも、対象の候補には 1 度だけ出す。
+/// A name shared by a scene, a session, and a clip is offered only once.
+#[test]
+fn shared_target_name_is_offered_once() {
+    const SHARED: &str = "\
+device d { port P }
+instrument i { device d channel 1 }
+clip same { i c:3:4 }
+scene same { same }
+session same { same }
+";
+    for marked in ["stop ‸", "pause ‸", "resume ‸"] {
+        assert_eq!(
+            complete_with(SHARED, marked),
+            [item(("same", "scene"), Identifier)],
+            "{marked:?}"
+        );
+    }
 }
 
 /// `arp(` の後は方向。
@@ -343,8 +409,10 @@ fn arpeggio_direction() {
     );
 }
 
-/// `手順2-Dで変更`: 現状は `>>` / `<<` を出さない。
-/// `changes in step 2-D`: currently `>>` / `<<` are not offered.
+/// clip の `[` の後はオプション。使用済みの bars / time / scale は除き、
+/// 重ねて書ける `>>` / `<<` は常に出す。
+/// Options follow `[` of a clip. Used bars / time / scale are excluded, while
+/// `>>` / `<<`, which may be repeated, are always offered.
 #[test]
 fn clip_options() {
     assert_completion(
@@ -353,14 +421,27 @@ fn clip_options() {
             "clip c [ba‸",
             "clip c [bars ‸",
             "clip c [>>] [‸",
+            "clip c [>>] [<<] [‸",
             "clip c [foo 1] [‸",
         ],
-        &keywords(&[BARS, TIME, SCALE]),
+        &keywords(&[BARS, TIME, SCALE, OCTAVE_UP, OCTAVE_DOWN]),
     );
-    assert_completion(&["clip c [bars 4] [‸"], &keywords(&[TIME, SCALE]));
-    assert_completion(&["clip c [time 3/4] [‸"], &keywords(&[BARS, SCALE]));
-    assert_completion(&["clip c [scale c_minor] [‸"], &keywords(&[BARS, TIME]));
-    assert_completion(&["clip c [bars 4] [time 3/4] [scale c_minor] [‸"], &[]);
+    assert_completion(
+        &["clip c [bars 4] [‸"],
+        &keywords(&[TIME, SCALE, OCTAVE_UP, OCTAVE_DOWN]),
+    );
+    assert_completion(
+        &["clip c [time 3/4] [‸"],
+        &keywords(&[BARS, SCALE, OCTAVE_UP, OCTAVE_DOWN]),
+    );
+    assert_completion(
+        &["clip c [scale c_minor] [‸"],
+        &keywords(&[BARS, TIME, OCTAVE_UP, OCTAVE_DOWN]),
+    );
+    assert_completion(
+        &["clip c [bars 4] [time 3/4] [scale c_minor] [‸"],
+        &keywords(&[OCTAVE_UP, OCTAVE_DOWN]),
+    );
 }
 
 /// 音名 1 つ分（9 種）の並びと、全体の件数を固定する。

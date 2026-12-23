@@ -1787,30 +1787,44 @@ fn recovery_points() {
     assert_cases(CASES, diagnostics);
 }
 
-/// TODO: 手順2-D で変更: 回復対象に pause / resume / mute / unmute が無く、これらの行からは再開しない。
-/// TODO: changes in step 2-D: pause / resume / mute / unmute are not recovery points yet.
+/// 再生制御の pause / resume / mute / unmute の行からも解析を再開する。
+/// pause / resume は stop と同じく空白なしの前方一致、mute / unmute は直後の空白が必須。
+/// Parsing also resumes at pause / resume / mute / unmute lines. Like stop, pause / resume
+/// match as bare prefixes, while mute / unmute require a following space.
 #[test]
-fn recovery_points_missing_commands() {
+fn recovery_points_playback_commands() {
     const CASES: &[Case] = &[
         (
             "foo\npause",
-            &["blocks=0", "0..9 構文エラー: 'foo' を解釈できませんでした"],
+            &["blocks=1", "0..4 構文エラー: 'foo' を解釈できませんでした"],
         ),
         (
             "foo\nresume verse",
-            &["blocks=0", "0..16 構文エラー: 'foo' を解釈できませんでした"],
+            &["blocks=1", "0..4 構文エラー: 'foo' を解釈できませんでした"],
         ),
         (
             "foo\nmute drums",
-            &["blocks=0", "0..14 構文エラー: 'foo' を解釈できませんでした"],
+            &["blocks=1", "0..4 構文エラー: 'foo' を解釈できませんでした"],
         ),
         (
             "foo\nunmute drums",
-            &["blocks=0", "0..16 構文エラー: 'foo' を解釈できませんでした"],
+            &["blocks=1", "0..4 構文エラー: 'foo' を解釈できませんでした"],
         ),
         (
             "foo\npause\nstop",
-            &["blocks=1", "0..10 構文エラー: 'foo' を解釈できませんでした"],
+            &["blocks=2", "0..4 構文エラー: 'foo' を解釈できませんでした"],
+        ),
+        (
+            "foo\npausefoo",
+            &[
+                "blocks=1",
+                "0..4 構文エラー: 'foo' を解釈できませんでした",
+                "9..12 構文エラー: 'foo' を解釈できませんでした",
+            ],
+        ),
+        (
+            "foo\nmutex",
+            &["blocks=0", "0..9 構文エラー: 'foo' を解釈できませんでした"],
         ),
     ];
     assert_cases(CASES, diagnostics);

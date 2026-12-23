@@ -1,5 +1,15 @@
 use super::completion::{CompletionItem, CompletionKind, CompletionProvider};
+use crate::ast::clip_arpeggio::PitchedClipKeyword;
+use crate::ast::clip_drum::DrumClipKeyword;
+use crate::ast::clip_options::ClipOptionKeyword;
+use crate::ast::device::DeviceKeyword;
+use crate::ast::instrument::InstrumentKeyword;
+use crate::ast::keyword::Keyword;
+use crate::ast::kit::KitKeyword;
+use crate::ast::playback::PlayTargetKeyword;
 use crate::ast::scale::ScaleType;
+use crate::ast::scene::SceneKeyword;
+use crate::ast::TopLevelKeyword;
 use crate::domain::pitch::NoteName;
 use crate::engine::registry::Registry;
 use crate::midi::port::list_ports;
@@ -78,15 +88,26 @@ pub enum CompletionContext {
     AfterPlay,
     /// "play session " の後: session名
     AfterPlaySession,
-    /// "stop " の後: clip名
+    /// "stop " の後: scene名 + session名
+    /// After "stop ": scene and session names
     AfterStop,
+    /// "pause " / "resume " の後: scene名 + session名 + clip名
+    /// After "pause " / "resume ": scene, session, and clip names
+    AfterPause,
+    /// "mute " / "unmute " の後: clip名
+    /// After "mute " / "unmute ": clip names
+    AfterMute,
     /// "include " の後: 補完なし
     AfterInclude,
     /// "var " の後: 補完なし
     AfterVar,
-    /// clip オプション "[" 内: bars/time/scale（使用済みオプションを除外）
-    /// Clip option inside `[`: bars/time/scale (excluding already used options)
-    ClipOption { used_options: Vec<String> },
+    /// clip オプション "[" 内: bars/time/scale（使用済みオプションを除外）と `>>` / `<<`
+    /// Clip option inside `[`: bars/time/scale (excluding already used options) and `>>` / `<<`
+    ClipOption {
+        /// 同じ clip で使用済みのオプション
+        /// Options already used in the same clip
+        used_options: Vec<ClipOptionKeyword>,
+    },
     /// clip オプション "[scale " 内: `<root>_<type>` トークン（例: `c_major`）
     ClipOptionAfterScale,
     /// `arp(` 直後: アルペジオ方向 (up / down / updown / random) を提案
@@ -160,8 +181,51 @@ pub fn brace_depth_at(source: &str, offset: usize) -> (i32, Option<usize>) {
     (depth, last_open)
 }
 
+/// 行頭の「キーワード + 半角空白」を読み、キーワードと残りに分ける
+///
+/// 空白がまだ無い（キーワードを入力中の）場合や、未知の語の場合は `None`。
+///
+/// Splits a leading "keyword + space" into the keyword and the rest.
+/// Returns `None` when there is no space yet (the keyword is still being typed)
+/// or the word is unknown.
+///
+/// # Arguments
+/// * `text` - 語の先頭から始まる文字列 / Text starting at the word
+///
+/// # Returns
+/// キーワードと、空白 1 個より後の文字列 / The keyword and the text after one space
+fn split_keyword<K: Keyword>(text: &str) -> Option<(K, &str)> {
+    let (word, rest) = text.split_once(' ')?;
+    Some((K::from_keyword(word)?, rest))
+}
+
+/// 行頭の「キーワード + 半角空白」のキーワードを返す
+/// Returns the keyword of a leading "keyword + space"
+///
+/// # Arguments
+/// * `text` - 語の先頭から始まる文字列 / Text starting at the word
+///
+/// # Returns
+/// キーワード。空白がまだ無い場合や未知の語なら `None`
+/// The keyword, or `None` without a following space or for an unknown word
+fn leading_keyword<K: Keyword>(text: &str) -> Option<K> {
+    split_keyword(text).map(|(keyword, _)| keyword)
+}
+
 /// 最後の開きブレース位置からブロックキーワードを特定する
-pub fn find_enclosing_block_keyword(source: &str, brace_pos: usize) -> Option<&str> {
+///
+/// Finds the keyword that leads the line of the opening brace.
+///
+/// # Arguments
+/// * `source` - ソース全体 / Whole source
+/// * `brace_pos` - `{` の位置 / Position of `{`
+///
+/// # Returns
+/// ブレースのある行の先頭語。トップレベルのキーワードでなければ `None`。
+/// 本体を持たないキーワード（`tempo` など）もそのまま返す
+/// The first word of the brace line, or `None` if it is not a top-level keyword.
+/// Keywords without a body (such as `tempo`) are returned as is
+pub fn find_enclosing_block_keyword(source: &str, brace_pos: usize) -> Option<TopLevelKeyword> {
     let before = &source[..brace_pos];
     let trimmed = before.trim_end();
     // ブレースの前は "keyword name" or "keyword name [options...]"
@@ -177,10 +241,7 @@ pub fn find_enclosing_block_keyword(source: &str, brace_pos: usize) -> Option<&s
     let last_line = trimmed.lines().last()?.trim();
     // 最初の単語がキーワード
     let first_word = last_line.split_whitespace().next()?;
-    match first_word {
-        "device" | "instrument" | "kit" | "clip" | "scene" | "session" => Some(first_word),
-        _ => None,
-    }
+    TopLevelKeyword::from_keyword(first_word)
 }
 
 /// カーソル位置の行テキスト（行頭からカーソルまで）を取得する
@@ -192,10 +253,9 @@ pub fn line_text_to_cursor(source: &str, offset: usize) -> &str {
 /// clip ブロック内に "use " があるかチェック（drum clip 判定）
 pub fn clip_has_use(source: &str, brace_pos: usize, cursor_offset: usize) -> bool {
     let block_content = &source[brace_pos + 1..cursor_offset];
-    block_content.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("use ")
-    })
+    block_content
+        .lines()
+        .any(|line| leading_keyword(line.trim()) == Some(DrumClipKeyword::Use))
 }
 
 /// カーソル位置の補完コンテキストを判定する
@@ -218,100 +278,94 @@ pub fn determine_completion_context(source: &str, offset: usize) -> CompletionCo
     let block_kw = find_enclosing_block_keyword(source, brace_pos);
 
     match block_kw {
-        Some("device") => determine_device_context(trimmed),
-        Some("instrument") => determine_instrument_context(trimmed),
-        Some("kit") => determine_kit_context(trimmed, depth),
-        Some("clip") => determine_clip_context(trimmed, source, brace_pos, offset),
-        Some("scene") => determine_scene_context(trimmed),
-        Some("session") => determine_session_context(trimmed),
-        _ => CompletionContext::TopLevel,
+        Some(TopLevelKeyword::Device) => determine_device_context(trimmed),
+        Some(TopLevelKeyword::Instrument) => determine_instrument_context(trimmed),
+        Some(TopLevelKeyword::Kit) => determine_kit_context(trimmed, depth),
+        Some(TopLevelKeyword::Clip) => determine_clip_context(trimmed, source, brace_pos, offset),
+        Some(TopLevelKeyword::Scene) => determine_scene_context(trimmed),
+        Some(TopLevelKeyword::Session) => determine_session_context(trimmed),
+        // `{ }` の本体を持たないキーワード
+        // Keywords without a `{ }` body
+        Some(
+            TopLevelKeyword::Tempo
+            | TopLevelKeyword::Scale
+            | TopLevelKeyword::Var
+            | TopLevelKeyword::Include
+            | TopLevelKeyword::Play
+            | TopLevelKeyword::Stop
+            | TopLevelKeyword::Pause
+            | TopLevelKeyword::Resume
+            | TopLevelKeyword::Mute
+            | TopLevelKeyword::Unmute,
+        )
+        | None => CompletionContext::TopLevel,
     }
 }
 
 /// トップレベルコンテキストを判定する
+///
+/// 「キーワード + 半角空白」で始まらない間は、キーワード自体の入力中とみなす。
+///
+/// Determines the context outside any block. Until the line starts with
+/// "keyword + space", the keyword itself is considered to be still being typed.
+///
+/// # Arguments
+/// * `trimmed` - 行頭の空白を除いた、カーソルまでの行テキスト
+///   / Line text up to the cursor without leading whitespace
+///
+/// # Returns
+/// 判定された `CompletionContext` / The determined context
 fn determine_toplevel_context(trimmed: &str) -> CompletionContext {
-    if trimmed.is_empty() {
+    let Some((keyword, rest)) = split_keyword::<TopLevelKeyword>(trimmed) else {
         return CompletionContext::TopLevel;
-    }
-
-    // "keyword " のパターンをチェック
-    let parts: Vec<&str> = trimmed.splitn(3, ' ').collect();
-    let keyword = parts[0];
+    };
 
     match keyword {
-        "clip" => {
-            if parts.len() >= 3 {
-                let rest = parts[2];
-                // rest 内の最後の "[" を探し、その後に "]" がなければオプション補完中
-                if let Some(last_bracket) = rest.rfind('[') {
-                    if !rest[last_bracket..].contains(']') {
-                        let after_bracket = &rest[last_bracket + 1..];
-                        let before_bracket = &rest[..last_bracket];
-                        let used_options = extract_used_options(before_bracket);
-                        return parse_clip_bracket_option(after_bracket, used_options);
-                    }
-                }
-                CompletionContext::AfterBlockKeyword
-            } else if parts.len() >= 2 {
-                CompletionContext::AfterBlockKeyword
-            } else {
-                CompletionContext::TopLevel
-            }
+        TopLevelKeyword::Clip => determine_clip_header_context(rest),
+        TopLevelKeyword::Device
+        | TopLevelKeyword::Instrument
+        | TopLevelKeyword::Kit
+        | TopLevelKeyword::Scene
+        | TopLevelKeyword::Session => CompletionContext::AfterBlockKeyword,
+        TopLevelKeyword::Tempo => CompletionContext::AfterTempo,
+        // `<root>_<type>` は 1 トークンなので段階は 1 つだけ
+        // `<root>_<type>` is a single token, so there is only one stage
+        TopLevelKeyword::Scale => CompletionContext::AfterScale,
+        TopLevelKeyword::Var => CompletionContext::AfterVar,
+        TopLevelKeyword::Include => CompletionContext::AfterInclude,
+        TopLevelKeyword::Play => match leading_keyword(rest) {
+            Some(PlayTargetKeyword::Session) => CompletionContext::AfterPlaySession,
+            None => CompletionContext::AfterPlay,
+        },
+        TopLevelKeyword::Stop => CompletionContext::AfterStop,
+        TopLevelKeyword::Pause | TopLevelKeyword::Resume => CompletionContext::AfterPause,
+        TopLevelKeyword::Mute | TopLevelKeyword::Unmute => CompletionContext::AfterMute,
+    }
+}
+
+/// clip のヘッダ（`clip ` の後）のコンテキストを判定する
+///
+/// Determines the context in a clip header, i.e. after `clip `.
+///
+/// # Arguments
+/// * `header` - `clip ` の後からカーソルまでの文字列 / Text from after `clip ` to the cursor
+///
+/// # Returns
+/// 閉じていない `[` の中ならオプションの文脈、それ以外は `AfterBlockKeyword`
+/// The option context inside an unclosed `[`, otherwise `AfterBlockKeyword`
+fn determine_clip_header_context(header: &str) -> CompletionContext {
+    // clip 名の後だけを見る / Only look after the clip name
+    let Some((_name, rest)) = header.split_once(' ') else {
+        return CompletionContext::AfterBlockKeyword;
+    };
+    // rest 内の最後の "[" を探し、その後に "]" がなければオプション補完中
+    // An option is being typed if no "]" follows the last "[" in rest
+    match rest.rfind('[') {
+        Some(bracket) if !rest[bracket..].contains(']') => {
+            let used_options = extract_used_options(&rest[..bracket]);
+            parse_clip_bracket_option(&rest[bracket + 1..], used_options)
         }
-        "device" | "instrument" | "kit" | "scene" | "session" => {
-            if parts.len() >= 2 {
-                CompletionContext::AfterBlockKeyword
-            } else {
-                CompletionContext::TopLevel
-            }
-        }
-        "tempo" => {
-            if parts.len() >= 2 {
-                CompletionContext::AfterTempo
-            } else {
-                CompletionContext::TopLevel
-            }
-        }
-        "scale" => {
-            // `<root>_<type>` は 1 トークンなので段階は 1 つだけ
-            // `<root>_<type>` is a single token, so there is only one stage
-            if parts.len() >= 2 {
-                CompletionContext::AfterScale
-            } else {
-                CompletionContext::TopLevel
-            }
-        }
-        "play" => {
-            if parts.len() >= 3 && parts[1] == "session" {
-                CompletionContext::AfterPlaySession
-            } else if parts.len() >= 2 {
-                CompletionContext::AfterPlay
-            } else {
-                CompletionContext::TopLevel
-            }
-        }
-        "stop" => {
-            if parts.len() >= 2 {
-                CompletionContext::AfterStop
-            } else {
-                CompletionContext::TopLevel
-            }
-        }
-        "include" => {
-            if parts.len() >= 2 {
-                CompletionContext::AfterInclude
-            } else {
-                CompletionContext::TopLevel
-            }
-        }
-        "var" => {
-            if parts.len() >= 2 {
-                CompletionContext::AfterVar
-            } else {
-                CompletionContext::TopLevel
-            }
-        }
-        _ => CompletionContext::TopLevel,
+        _ => CompletionContext::AfterBlockKeyword,
     }
 }
 
@@ -329,40 +383,40 @@ fn determine_toplevel_context(trimmed: &str) -> CompletionContext {
 fn determine_device_context(trimmed: &str) -> CompletionContext {
     // "port " (port + 半角空白1個以上) の後ろなら実ポート名補完
     // "port" 単体（後続空白なし）はまだ DeviceBody（port キーワード自体の補完を許容）
-    if trimmed.starts_with("port ") {
-        return CompletionContext::DeviceAfterPort;
+    match leading_keyword(trimmed) {
+        Some(DeviceKeyword::Port) => CompletionContext::DeviceAfterPort,
+        Some(DeviceKeyword::Transport) | None => CompletionContext::DeviceBody,
     }
-    CompletionContext::DeviceBody
 }
 
 /// instrument ブロック内のコンテキストを判定する
+///
+/// Determines the context inside an instrument block.
+///
+/// # Arguments
+/// * `trimmed` - 行頭の空白を除いた、カーソルまでの行テキスト
+///   / Line text up to the cursor without leading whitespace
+///
+/// # Returns
+/// 判定された `CompletionContext` / The determined context
 fn determine_instrument_context(trimmed: &str) -> CompletionContext {
-    if trimmed.is_empty() {
-        return CompletionContext::InstrumentBody;
-    }
-    if trimmed.starts_with("device ") {
-        return CompletionContext::InstrumentAfterDevice;
-    }
-    if trimmed.starts_with("note ") {
-        return CompletionContext::InstrumentAfterNote;
-    }
-    if trimmed.starts_with("channel ")
-        || trimmed.starts_with("gate_normal ")
-        || trimmed.starts_with("gate_staccato ")
-        || trimmed.starts_with("velocity_normal ")
-        || trimmed.starts_with("velocity_accent ")
-        || trimmed.starts_with("velocity_ghost ")
-    {
-        return CompletionContext::NumberExpected;
-    }
-    if trimmed.starts_with("cc ") {
+    match leading_keyword(trimmed) {
+        Some(InstrumentKeyword::Device) => CompletionContext::InstrumentAfterDevice,
+        Some(InstrumentKeyword::Note) => CompletionContext::InstrumentAfterNote,
+        Some(
+            InstrumentKeyword::Channel
+            | InstrumentKeyword::GateNormal
+            | InstrumentKeyword::GateStaccato
+            | InstrumentKeyword::VelocityNormal
+            | InstrumentKeyword::VelocityAccent
+            | InstrumentKeyword::VelocityGhost,
+        ) => CompletionContext::NumberExpected,
         // "cc alias_name cc_number" - エイリアスやCC番号は自由入力
-        return CompletionContext::AfterBlockKeyword;
+        // "cc alias_name cc_number" - the alias and CC number are free input
+        Some(InstrumentKeyword::Cc) => CompletionContext::AfterBlockKeyword,
+        Some(InstrumentKeyword::Var) => CompletionContext::AfterVar,
+        None => CompletionContext::InstrumentBody,
     }
-    if trimmed.starts_with("var ") {
-        return CompletionContext::AfterVar;
-    }
-    CompletionContext::InstrumentBody
 }
 
 /// kit ブロック内のコンテキストを判定する
@@ -374,23 +428,36 @@ fn determine_kit_context(trimmed: &str, depth: i32) -> CompletionContext {
     if depth > 1 {
         return CompletionContext::NumberExpected;
     }
-    if trimmed.starts_with("device ") {
-        return CompletionContext::KitAfterDevice;
+    match leading_keyword(trimmed) {
+        Some(KitKeyword::Device) => CompletionContext::KitAfterDevice,
+        None => CompletionContext::KitBody,
     }
-    CompletionContext::KitBody
 }
 
 /// 閉じたブラケット `[...] ` から使用済みオプションキーワードを抽出する
-/// Extract used option keywords from closed brackets `[...]`
-fn extract_used_options(text: &str) -> Vec<String> {
+///
+/// `>>` / `<<` は重ねて書けるので使用済みに数えない。未知の語も無視する。
+///
+/// Extracts used option keywords from closed brackets `[...]`.
+/// `>>` / `<<` may be repeated and are not counted; unknown words are ignored.
+///
+/// # Arguments
+/// * `text` - 補完中の `[` より前の文字列 / Text before the `[` being completed
+///
+/// # Returns
+/// 出現順の使用済みオプション / Used options in order of appearance
+fn extract_used_options(text: &str) -> Vec<ClipOptionKeyword> {
     let mut used = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('[') {
         if let Some(close) = rest[open..].find(']') {
-            let inner = rest[open + 1..open + close].trim();
-            if let Some(keyword) = inner.split_whitespace().next() {
-                used.push(keyword.to_string());
-            }
+            let inner = &rest[open + 1..open + close];
+            used.extend(
+                inner
+                    .split_whitespace()
+                    .next()
+                    .and_then(ClipOptionKeyword::from_keyword),
+            );
             rest = &rest[open + close + 1..];
         } else {
             break;
@@ -401,12 +468,24 @@ fn extract_used_options(text: &str) -> Vec<String> {
 
 /// `[` の後の文字列から clip オプションコンテキストを判定する
 /// Determine clip option context from the string after `[`
-fn parse_clip_bracket_option(after_bracket: &str, used_options: Vec<String>) -> CompletionContext {
-    let trimmed = after_bracket.trim_start();
-    if trimmed.starts_with("scale ") {
-        return CompletionContext::ClipOptionAfterScale;
+///
+/// # Arguments
+/// * `after_bracket` - `[` の後からカーソルまでの文字列 / Text from after `[` to the cursor
+/// * `used_options` - 同じ clip で使用済みのオプション / Options already used in the clip
+///
+/// # Returns
+/// `scale ` の後なら `ClipOptionAfterScale`、それ以外は `ClipOption`
+/// `ClipOptionAfterScale` after `scale `, otherwise `ClipOption`
+fn parse_clip_bracket_option(
+    after_bracket: &str,
+    used_options: Vec<ClipOptionKeyword>,
+) -> CompletionContext {
+    match leading_keyword(after_bracket.trim_start()) {
+        Some(ClipOptionKeyword::Scale) => CompletionContext::ClipOptionAfterScale,
+        Some(ClipOptionKeyword::Bars | ClipOptionKeyword::Time) | None => {
+            CompletionContext::ClipOption { used_options }
+        }
     }
-    CompletionContext::ClipOption { used_options }
 }
 
 /// 行頭からカーソルまでのテキストを見て、`arp(` 直後 / `arp(<dir>, ` 直後を判定する。
@@ -422,8 +501,8 @@ fn parse_clip_bracket_option(after_bracket: &str, used_options: Vec<String>) -> 
 /// completion).
 fn detect_arp_completion(line: &str) -> Option<CompletionContext> {
     // 直近の `arp(` を探す。複数 arp が同じ行にある場合は最後のものを採用。
-    let arp_pos = line.rfind("arp(")?;
-    let after_open = &line[arp_pos + 4..];
+    let arp_open = format!("{}(", PitchedClipKeyword::Arp.keyword());
+    let (_, after_open) = line.rsplit_once(&arp_open)?;
     // すでに `)` で閉じられている場合は補完対象外
     if after_open.contains(')') {
         return None;
@@ -479,11 +558,10 @@ fn determine_clip_context(
         let scale = extract_clip_local_scale(source, brace_pos);
         return CompletionContext::PitchedClipLineStart { scale };
     }
-    if trimmed.starts_with("use ") {
-        return CompletionContext::ClipAfterUse;
-    }
-    if trimmed.starts_with("resolution ") {
-        return CompletionContext::NumberExpected;
+    match leading_keyword(trimmed) {
+        Some(DrumClipKeyword::Use) => return CompletionContext::ClipAfterUse,
+        Some(DrumClipKeyword::Resolution) => return CompletionContext::NumberExpected,
+        None => {}
     }
     if clip_has_use(source, brace_pos, cursor_offset) {
         CompletionContext::DrumClipBody
@@ -531,9 +609,10 @@ fn extract_clip_local_scale(source: &str, brace_pos: usize) -> Option<(NoteName,
         let after_open = &rest[open + 1..];
         let close_rel = after_open.find(']')?;
         let inner = after_open[..close_rel].trim();
-        if let Some(args) = inner.strip_prefix("scale ") {
+        if let Some((ClipOptionKeyword::Scale, args)) = split_keyword(inner) {
             // `parse_scale` は "scale ..." 全体を期待するので prefix を再構築
-            let candidate = format!("scale {}", args.trim());
+            // `parse_scale` expects the whole "scale ...", so rebuild the prefix
+            let candidate = format!("{} {}", TopLevelKeyword::Scale.keyword(), args.trim());
             if let Ok((_, sd)) = parse_scale(&candidate) {
                 found = Some((sd.root, sd.scale_type));
             }
@@ -545,13 +624,10 @@ fn extract_clip_local_scale(source: &str, brace_pos: usize) -> Option<(NoteName,
 
 /// scene ブロック内のコンテキストを判定する
 fn determine_scene_context(trimmed: &str) -> CompletionContext {
-    if trimmed.is_empty() {
-        return CompletionContext::SceneBody;
+    match leading_keyword(trimmed) {
+        Some(SceneKeyword::Tempo) => CompletionContext::AfterTempo,
+        Some(SceneKeyword::Mute) | None => CompletionContext::SceneBody,
     }
-    if trimmed.starts_with("tempo ") {
-        return CompletionContext::AfterTempo;
-    }
-    CompletionContext::SceneBody
 }
 
 /// session ブロック内のコンテキストを判定する
@@ -568,6 +644,54 @@ fn determine_session_context(trimmed: &str) -> CompletionContext {
     CompletionContext::SessionBody
 }
 
+/// 定義済みの device 名の補完候補を返す
+/// Returns completions for the defined device names
+fn device_name_completions(registry: &Registry) -> Vec<CompletionItem> {
+    CompletionProvider::identifier_completions(
+        &registry.device_names(),
+        TopLevelKeyword::Device.keyword(),
+    )
+}
+
+/// 定義済みの clip 名の補完候補を返す
+/// Returns completions for the defined clip names
+fn clip_name_completions(registry: &Registry) -> Vec<CompletionItem> {
+    CompletionProvider::identifier_completions(
+        &registry.clip_names(),
+        TopLevelKeyword::Clip.keyword(),
+    )
+}
+
+/// 定義済みの scene 名の補完候補を返す
+/// Returns completions for the defined scene names
+fn scene_name_completions(registry: &Registry) -> Vec<CompletionItem> {
+    CompletionProvider::identifier_completions(
+        &registry.scene_names(),
+        TopLevelKeyword::Scene.keyword(),
+    )
+}
+
+/// 定義済みの session 名の補完候補を返す
+/// Returns completions for the defined session names
+fn session_name_completions(registry: &Registry) -> Vec<CompletionItem> {
+    CompletionProvider::identifier_completions(
+        &registry.session_names(),
+        TopLevelKeyword::Session.keyword(),
+    )
+}
+
+/// 再生単位（scene と session）の名前の補完候補を返す
+///
+/// 同じ名前の scene と session があれば、scene の候補だけを出す。
+///
+/// Returns completions for the playback units, i.e. scene and session names.
+/// If a scene and a session share a name, only the scene item is listed.
+fn playback_target_completions(registry: &Registry) -> Vec<CompletionItem> {
+    let mut items = scene_name_completions(registry);
+    append_unique_labels(&mut items, session_name_completions(registry));
+    items
+}
+
 /// コンテキストに基づいて補完候補を生成する
 pub fn build_completion_items(ctx: &CompletionContext, registry: &Registry) -> Vec<CompletionItem> {
     match ctx {
@@ -581,12 +705,12 @@ pub fn build_completion_items(ctx: &CompletionContext, registry: &Registry) -> V
         }
 
         CompletionContext::AfterInclude => {
-            // TODO: base_pathがbuild_completion_itemsに渡されていないため、
-            // 現段階ではregistryから取得できない。将来的にbase_pathを渡す必要がある。
-            // 今は空のベクターを返す（後方互換）
-            // TODO: base_path is not passed to build_completion_items yet,
-            // so it cannot be obtained from the registry. base_path needs to be passed in the future.
-            // For now, return an empty vector (backward compatible)
+            // nvim と daemon は実行環境が違い、daemon からは編集中のファイルの周辺が
+            // 見えるとは限らない。そのため include パス補完は plugin が担当し、
+            // daemon は常に空を返す。
+            // nvim and the daemon run in different environments, so the daemon may
+            // not see the files around the one being edited. The plugin therefore
+            // completes include paths, and the daemon always returns nothing.
             vec![]
         }
 
@@ -608,23 +732,22 @@ pub fn build_completion_items(ctx: &CompletionContext, registry: &Registry) -> V
 
         CompletionContext::InstrumentBody => CompletionProvider::instrument_body_completions(),
 
-        CompletionContext::InstrumentAfterDevice => {
-            CompletionProvider::identifier_completions(&registry.device_names(), "device")
-        }
+        CompletionContext::InstrumentAfterDevice => device_name_completions(registry),
 
         CompletionContext::InstrumentAfterNote => CompletionProvider::note_completions(),
 
         CompletionContext::KitBody => CompletionProvider::kit_body_completions(),
 
-        CompletionContext::KitAfterDevice => {
-            CompletionProvider::identifier_completions(&registry.device_names(), "device")
-        }
+        CompletionContext::KitAfterDevice => device_name_completions(registry),
 
         CompletionContext::PitchedClipLineStart { .. } => {
             // 行頭は instrument 名だけが書ける位置。音名/コードは出さない。
             // Only instrument names are valid here; note names and chord names
             // cannot appear at the start of a pitched-clip line.
-            CompletionProvider::identifier_completions(&registry.instrument_names(), "instrument")
+            CompletionProvider::identifier_completions(
+                &registry.instrument_names(),
+                TopLevelKeyword::Instrument.keyword(),
+            )
         }
 
         CompletionContext::PitchedClipAfterInstrument { scale } => {
@@ -673,20 +796,18 @@ pub fn build_completion_items(ctx: &CompletionContext, registry: &Registry) -> V
             items
         }
 
-        CompletionContext::ClipAfterUse => {
-            CompletionProvider::identifier_completions(&registry.kit_names(), "kit")
-        }
+        CompletionContext::ClipAfterUse => CompletionProvider::identifier_completions(
+            &registry.kit_names(),
+            TopLevelKeyword::Kit.keyword(),
+        ),
 
         CompletionContext::SceneBody => {
-            let mut items =
-                CompletionProvider::identifier_completions(&registry.clip_names(), "clip");
+            let mut items = clip_name_completions(registry);
             items.extend(CompletionProvider::scene_body_keyword_completions());
             items
         }
 
-        CompletionContext::SessionBody => {
-            CompletionProvider::identifier_completions(&registry.scene_names(), "scene")
-        }
+        CompletionContext::SessionBody => scene_name_completions(registry),
 
         CompletionContext::SessionAfterBracket => {
             CompletionProvider::session_entry_option_completions()
@@ -695,25 +816,25 @@ pub fn build_completion_items(ctx: &CompletionContext, registry: &Registry) -> V
         CompletionContext::AfterScale => CompletionProvider::scale_completions(),
 
         CompletionContext::AfterPlay => {
-            let mut items =
-                CompletionProvider::identifier_completions(&registry.scene_names(), "scene");
+            let mut items = scene_name_completions(registry);
             items.extend(CompletionProvider::play_keyword_completions());
             items
         }
 
-        CompletionContext::AfterPlaySession => {
-            CompletionProvider::identifier_completions(&registry.session_names(), "session")
+        CompletionContext::AfterPlaySession => session_name_completions(registry),
+
+        CompletionContext::AfterStop => playback_target_completions(registry),
+
+        CompletionContext::AfterPause => {
+            let mut items = playback_target_completions(registry);
+            append_unique_labels(&mut items, clip_name_completions(registry));
+            items
         }
 
-        CompletionContext::AfterStop => {
-            CompletionProvider::identifier_completions(&registry.clip_names(), "clip")
-        }
+        CompletionContext::AfterMute => clip_name_completions(registry),
 
         CompletionContext::ClipOption { ref used_options } => {
-            CompletionProvider::clip_option_completions()
-                .into_iter()
-                .filter(|item| !used_options.contains(&item.label))
-                .collect()
+            CompletionProvider::clip_option_completions(used_options)
         }
 
         CompletionContext::ClipOptionAfterScale => CompletionProvider::scale_completions(),
@@ -767,10 +888,12 @@ pub fn offset_to_line_col(source: &str, offset: usize) -> (u32, u32) {
 }
 
 /// `extra` のうち、`items` にまだ無いラベルの候補だけを `items` の末尾に追加する。
-/// ダイアトニックコードと全種類コードで同じラベルが二重に出ないようにするために使う。
+/// ダイアトニックコードと全種類コード、同名の scene / session / clip などで、
+/// 同じラベルが二重に出ないようにするために使う。
 ///
 /// Appends the items of `extra` whose labels are not yet in `items`.
-/// Used so that a diatonic chord and the same all-suffix chord are not listed twice.
+/// Used so that the same label is not listed twice, e.g. a diatonic chord and the same
+/// all-suffix chord, or a scene, session, and clip sharing a name.
 ///
 /// # Arguments
 /// * `items` - 追加先の補完候補 / Destination completion items
@@ -870,25 +993,37 @@ mod tests {
     #[test]
     fn find_block_keyword_device() {
         let src = "device synth {";
-        assert_eq!(find_enclosing_block_keyword(src, 13), Some("device"));
+        assert_eq!(
+            find_enclosing_block_keyword(src, 13),
+            Some(TopLevelKeyword::Device)
+        );
     }
 
     #[test]
     fn find_block_keyword_clip_with_options() {
         let src = "clip bass_a [bars 1] {";
-        assert_eq!(find_enclosing_block_keyword(src, 21), Some("clip"));
+        assert_eq!(
+            find_enclosing_block_keyword(src, 21),
+            Some(TopLevelKeyword::Clip)
+        );
     }
 
     #[test]
     fn find_block_keyword_scene() {
         let src = "scene intro {";
-        assert_eq!(find_enclosing_block_keyword(src, 12), Some("scene"));
+        assert_eq!(
+            find_enclosing_block_keyword(src, 12),
+            Some(TopLevelKeyword::Scene)
+        );
     }
 
     #[test]
     fn find_block_keyword_session() {
         let src = "session main {";
-        assert_eq!(find_enclosing_block_keyword(src, 13), Some("session"));
+        assert_eq!(
+            find_enclosing_block_keyword(src, 13),
+            Some(TopLevelKeyword::Session)
+        );
     }
 
     // --- determine_completion_context tests ---
@@ -1269,7 +1404,7 @@ mod tests {
         assert_eq!(
             determine_completion_context(src, src.len()),
             CompletionContext::ClipOption {
-                used_options: vec!["bars".to_string()]
+                used_options: vec![ClipOptionKeyword::Bars]
             }
         );
     }
@@ -1281,7 +1416,7 @@ mod tests {
         assert_eq!(
             determine_completion_context(src, src.len()),
             CompletionContext::ClipOption {
-                used_options: vec!["scale".to_string()]
+                used_options: vec![ClipOptionKeyword::Scale]
             }
         );
     }
@@ -1293,7 +1428,7 @@ mod tests {
         assert_eq!(
             determine_completion_context(src, src.len()),
             CompletionContext::ClipOption {
-                used_options: vec!["bars".to_string(), "scale".to_string()]
+                used_options: vec![ClipOptionKeyword::Bars, ClipOptionKeyword::Scale]
             }
         );
     }

@@ -3,11 +3,17 @@
 //! LSP補完リクエストに対して、コンテキストに応じた補完候補を生成する。
 //! キーワード・ノート名・コード名・CC名・識別子など各種候補を提供する。
 
-use std::path::Path;
-
 use super::diatonic;
-use crate::ast::instrument::InstrumentDef;
+use crate::ast::clip_arpeggio::ArpeggioDirection;
+use crate::ast::clip_drum::DrumClipKeyword;
+use crate::ast::clip_options::{ClipOptionKeyword, OctaveShiftToken};
+use crate::ast::device::DeviceKeyword;
+use crate::ast::instrument::{InstrumentDef, InstrumentKeyword};
+use crate::ast::kit::KitKeyword;
+use crate::ast::playback::{PlayTargetKeyword, RepeatKeyword};
 use crate::ast::scale::ScaleType;
+use crate::ast::scene::SceneKeyword;
+use crate::ast::TopLevelKeyword;
 use crate::domain::chord::ChordSuffix;
 use crate::domain::pitch::NoteName;
 
@@ -75,18 +81,21 @@ fn note_display_label(note: NoteName) -> &'static str {
     }
 }
 
-/// スケール種別の日本語表示名を返す（scale 補完の `detail` 用）
-fn scale_type_japanese_name(scale_type: ScaleType) -> &'static str {
-    match scale_type {
-        ScaleType::Major => "メジャー",
-        ScaleType::Minor => "ナチュラルマイナー",
-        ScaleType::HarmonicMinor => "ハーモニックマイナー",
-        ScaleType::MelodicMinor => "メロディックマイナー",
-        ScaleType::Dorian => "ドリアン",
-        ScaleType::Phrygian => "フリジアン",
-        ScaleType::Lydian => "リディアン",
-        ScaleType::Mixolydian => "ミクソリディアン",
-        ScaleType::Locrian => "ロクリアン",
+/// キーワードの補完候補を 1 件作る。
+/// Builds one keyword completion item.
+///
+/// # Arguments
+/// * `label` - キーワードの綴り / Keyword spelling
+/// * `detail` - 説明文。表示しないなら `None` / Description, or `None` to omit it
+///
+/// # Returns
+/// `sort_text` の無い `Keyword` 種別の候補 / A `Keyword` item without `sort_text`
+fn keyword_item(label: &str, detail: Option<&str>) -> CompletionItem {
+    CompletionItem {
+        label: label.to_string(),
+        detail: detail.map(str::to_string),
+        kind: CompletionKind::Keyword,
+        sort_text: None,
     }
 }
 
@@ -129,32 +138,10 @@ impl CompletionProvider {
     /// # Returns
     /// DSLのトップレベルキーワード一覧（device, instrument, clip 等）
     pub fn keyword_completions() -> Vec<CompletionItem> {
-        [
-            "device",
-            "instrument",
-            "kit",
-            "clip",
-            "scene",
-            "session",
-            "tempo",
-            "scale",
-            "var",
-            "include",
-            "play",
-            "stop",
-            "pause",
-            "resume",
-            "mute",
-            "unmute",
-        ]
-        .iter()
-        .map(|kw| CompletionItem {
-            label: kw.to_string(),
-            detail: None,
-            kind: CompletionKind::Keyword,
-            sort_text: None,
-        })
-        .collect()
+        TopLevelKeyword::ALL
+            .iter()
+            .map(|k| keyword_item(k.keyword(), None))
+            .collect()
     }
 
     /// ノート名の補完候補を返す
@@ -320,23 +307,10 @@ impl CompletionProvider {
     /// # Returns
     /// device ブロック内のキーワード（`port`, `transport`）
     pub fn device_body_completions() -> Vec<CompletionItem> {
-        vec![
-            CompletionItem {
-                label: "port".to_string(),
-                detail: Some("MIDIポート名".to_string()),
-                kind: CompletionKind::Keyword,
-                sort_text: None,
-            },
-            CompletionItem {
-                label: "transport".to_string(),
-                detail: Some(
-                    "MIDI System Real-Time (Start/Stop) 送出の有効化 (true|false, 既定: true)"
-                        .to_string(),
-                ),
-                kind: CompletionKind::Keyword,
-                sort_text: None,
-            },
-        ]
+        DeviceKeyword::ALL
+            .iter()
+            .map(|k| keyword_item(k.keyword(), Some(k.description())))
+            .collect()
     }
 
     /// 実 MIDI ポート名のスライスから補完候補を生成する
@@ -374,26 +348,10 @@ impl CompletionProvider {
     /// # Returns
     /// instrument ブロック内のキーワード（device, channel, note 等）
     pub fn instrument_body_completions() -> Vec<CompletionItem> {
-        [
-            ("device", "MIDIデバイス参照"),
-            ("channel", "MIDIチャンネル (1-16)"),
-            ("note", "固定ノート (ドラム用)"),
-            ("gate_normal", "通常Gate比率 (%)"),
-            ("gate_staccato", "スタッカートGate比率 (%)"),
-            ("velocity_normal", "通常ベロシティ (0-127)"),
-            ("velocity_accent", "アクセントベロシティ (0-127)"),
-            ("velocity_ghost", "ゴーストベロシティ (0-127)"),
-            ("cc", "CCマッピング (エイリアス CC番号)"),
-            ("var", "ローカル変数定義"),
-        ]
-        .iter()
-        .map(|(kw, detail)| CompletionItem {
-            label: kw.to_string(),
-            detail: Some(detail.to_string()),
-            kind: CompletionKind::Keyword,
-            sort_text: None,
-        })
-        .collect()
+        InstrumentKeyword::ALL
+            .iter()
+            .map(|k| keyword_item(k.keyword(), Some(k.description())))
+            .collect()
     }
 
     /// kit ブロック内で有効なキーワード補完候補を返す
@@ -401,32 +359,35 @@ impl CompletionProvider {
     /// # Returns
     /// kit ブロック内のキーワード（`device`）
     pub fn kit_body_completions() -> Vec<CompletionItem> {
-        vec![CompletionItem {
-            label: "device".to_string(),
-            detail: Some("MIDIデバイス参照".to_string()),
-            kind: CompletionKind::Keyword,
-            sort_text: None,
-        }]
+        KitKeyword::ALL
+            .iter()
+            .map(|k| keyword_item(k.keyword(), Some(k.description())))
+            .collect()
     }
 
-    /// clip オプション `[...]` 内のキーワード補完候補を返す
+    /// clip オプション `[...]` 内の補完候補を返す
+    ///
+    /// bars / time / scale は使用済みのものを除く。`>>` / `<<` は重ねて書けるので常に出す。
+    ///
+    /// Returns completions inside a clip option `[...]`.
+    /// Used bars / time / scale are excluded; `>>` / `<<` may be repeated, so they
+    /// are always offered.
+    ///
+    /// # Arguments
+    /// * `used` - 同じ clip で使用済みのオプション / Options already used in the clip
     ///
     /// # Returns
-    /// clip オプションのキーワード（bars, time, scale）
-    pub fn clip_option_completions() -> Vec<CompletionItem> {
-        [
-            ("bars", "小節数"),
-            ("time", "拍子 (例: 3/4)"),
-            ("scale", "スケール指定"),
-        ]
-        .iter()
-        .map(|(kw, detail)| CompletionItem {
-            label: kw.to_string(),
-            detail: Some(detail.to_string()),
-            kind: CompletionKind::Keyword,
-            sort_text: None,
-        })
-        .collect()
+    /// 未使用のオプション（bars, time, scale）に続けてオクターブシフト（`>>`, `<<`）
+    /// Unused options followed by the octave shifts
+    pub fn clip_option_completions(used: &[ClipOptionKeyword]) -> Vec<CompletionItem> {
+        let options = ClipOptionKeyword::ALL
+            .iter()
+            .filter(|k| !used.contains(k))
+            .map(|k| keyword_item(k.keyword(), Some(k.description())));
+        let shifts = OctaveShiftToken::ALL
+            .iter()
+            .map(|t| keyword_item(t.keyword(), Some(t.description())));
+        options.chain(shifts).collect()
     }
 
     /// ドラム clip 内で有効なキーワード補完候補を返す
@@ -434,20 +395,10 @@ impl CompletionProvider {
     /// # Returns
     /// ドラム clip 内のキーワード（use, resolution）
     pub fn drum_clip_body_completions() -> Vec<CompletionItem> {
-        vec![
-            CompletionItem {
-                label: "use".to_string(),
-                detail: Some("ドラムキット参照".to_string()),
-                kind: CompletionKind::Keyword,
-                sort_text: None,
-            },
-            CompletionItem {
-                label: "resolution".to_string(),
-                detail: Some("ステップ解像度 (例: 16)".to_string()),
-                kind: CompletionKind::Keyword,
-                sort_text: None,
-            },
-        ]
+        DrumClipKeyword::ALL
+            .iter()
+            .map(|k| keyword_item(k.keyword(), Some(k.description())))
+            .collect()
     }
 
     /// scene ブロック内で有効な追加キーワード補完候補を返す
@@ -457,20 +408,10 @@ impl CompletionProvider {
     /// - `tempo`: テンポ変化（§8.4）
     /// - `mute`: clip 行への前置で初期 mute 状態でロード（§8.6）
     pub fn scene_body_keyword_completions() -> Vec<CompletionItem> {
-        vec![
-            CompletionItem {
-                label: "tempo".to_string(),
-                detail: Some("テンポ変化 (絶対値 or +N)".to_string()),
-                kind: CompletionKind::Keyword,
-                sort_text: None,
-            },
-            CompletionItem {
-                label: "mute".to_string(),
-                detail: Some("§8.6: 続く clip 行を初期 mute 状態でロード".to_string()),
-                kind: CompletionKind::Keyword,
-                sort_text: None,
-            },
-        ]
+        SceneKeyword::ALL
+            .iter()
+            .map(|k| keyword_item(k.keyword(), Some(k.description())))
+            .collect()
     }
 
     /// session エントリのオプション補完候補を返す
@@ -478,20 +419,10 @@ impl CompletionProvider {
     /// # Returns
     /// session エントリのオプション（repeat, loop）
     pub fn session_entry_option_completions() -> Vec<CompletionItem> {
-        vec![
-            CompletionItem {
-                label: "repeat".to_string(),
-                detail: Some("繰り返し回数".to_string()),
-                kind: CompletionKind::Keyword,
-                sort_text: None,
-            },
-            CompletionItem {
-                label: "loop".to_string(),
-                detail: Some("無限ループ".to_string()),
-                kind: CompletionKind::Keyword,
-                sort_text: None,
-            },
-        ]
+        RepeatKeyword::ALL
+            .iter()
+            .map(|k| keyword_item(k.keyword(), Some(k.description())))
+            .collect()
     }
 
     /// `scale ` / `[scale ` 直後の補完候補を返す。
@@ -520,7 +451,7 @@ impl CompletionProvider {
                         detail: Some(format!(
                             "{} {}",
                             note_display_label(*root),
-                            scale_type_japanese_name(*st)
+                            st.description()
                         )),
                         kind: CompletionKind::Keyword,
                         sort_text: Some(format!("{ri:02}_{ti:02}")),
@@ -534,12 +465,10 @@ impl CompletionProvider {
     /// # Returns
     /// play ターゲットのキーワード（`session`）
     pub fn play_keyword_completions() -> Vec<CompletionItem> {
-        vec![CompletionItem {
-            label: "session".to_string(),
-            detail: Some("セッション再生".to_string()),
-            kind: CompletionKind::Keyword,
-            sort_text: None,
-        }]
+        PlayTargetKeyword::ALL
+            .iter()
+            .map(|k| keyword_item(k.keyword(), Some(k.description())))
+            .collect()
     }
 
     /// アルペジオ方向の補完候補を返す
@@ -547,20 +476,10 @@ impl CompletionProvider {
     /// # Returns
     /// アルペジオ方向の一覧（up, down, updown, random）
     pub fn arpeggio_direction_completions() -> Vec<CompletionItem> {
-        [
-            ("up", "上昇"),
-            ("down", "下降"),
-            ("updown", "上昇→下降"),
-            ("random", "ランダム"),
-        ]
-        .iter()
-        .map(|(dir, detail)| CompletionItem {
-            label: dir.to_string(),
-            detail: Some(detail.to_string()),
-            kind: CompletionKind::Keyword,
-            sort_text: None,
-        })
-        .collect()
+        ArpeggioDirection::ALL
+            .iter()
+            .map(|k| keyword_item(k.keyword(), Some(k.description())))
+            .collect()
     }
 
     /// アルペジオ第2引数（音価）の補完候補を返す
@@ -630,51 +549,6 @@ impl CompletionProvider {
                 }
             })
             .collect()
-    }
-
-    /// インクルードパスの補完候補を返す（.cvg/.lcvgc ファイル）
-    /// Returns completion candidates for include paths (.cvg/.lcvgc files)
-    ///
-    /// # Arguments
-    /// * `base_path` - ベースディレクトリのパス / Base directory path
-    ///
-    /// # Returns
-    /// .cvg/.lcvgc ファイルのパス補完候補リスト / List of .cvg/.lcvgc file path completion candidates
-    pub fn include_path_completions(base_path: &Path) -> Vec<CompletionItem> {
-        let mut items = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(base_path) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                        if ext == "cvg" || ext == "lcvgc" {
-                            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                                items.push(CompletionItem {
-                                    label: name.to_string(),
-                                    detail: Some("include file".to_string()),
-                                    kind: CompletionKind::Identifier,
-                                    sort_text: None,
-                                });
-                            }
-                        }
-                    }
-                } else if path.is_dir() {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        // ドットで始まるディレクトリはスキップ
-                        // Skip directories starting with a dot
-                        if !name.starts_with('.') {
-                            items.push(CompletionItem {
-                                label: format!("{}/", name),
-                                detail: Some("directory".to_string()),
-                                kind: CompletionKind::Identifier,
-                                sort_text: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        items
     }
 }
 
@@ -1146,38 +1020,6 @@ mod tests {
     #[test]
     fn test_identifier_completions_empty() {
         let items = CompletionProvider::identifier_completions(&[], "clip");
-        assert!(items.is_empty());
-    }
-
-    #[test]
-    fn test_include_path_completions() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("setup.cvg"), "").unwrap();
-        std::fs::write(dir.path().join("drums.lcvgc"), "").unwrap();
-        std::fs::write(dir.path().join("readme.md"), "").unwrap();
-        std::fs::create_dir(dir.path().join("clips")).unwrap();
-        std::fs::create_dir(dir.path().join(".hidden")).unwrap();
-
-        let items = CompletionProvider::include_path_completions(dir.path());
-        // .cvg と .lcvgc ファイルのみ + ディレクトリ（.hidden除外）
-        assert!(items.iter().any(|i| i.label == "setup.cvg"));
-        assert!(items.iter().any(|i| i.label == "drums.lcvgc"));
-        assert!(items.iter().any(|i| i.label == "clips/"));
-        assert!(!items.iter().any(|i| i.label == "readme.md"));
-        assert!(!items.iter().any(|i| i.label.contains(".hidden")));
-    }
-
-    #[test]
-    fn test_include_path_completions_empty_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let items = CompletionProvider::include_path_completions(dir.path());
-        assert!(items.is_empty());
-    }
-
-    #[test]
-    fn test_include_path_completions_nonexistent() {
-        use std::path::Path;
-        let items = CompletionProvider::include_path_completions(Path::new("/nonexistent/path"));
         assert!(items.is_empty());
     }
 
