@@ -1024,6 +1024,12 @@ Clip lines for pitched instruments (chord / lead / bass, etc.) can also use `|` 
 - Accumulated length < 1 beat → **pad the gap with rests** and advance to the next beat boundary
 - Accumulated length > 1 beat → **roll back to the previous beat boundary** (trim the trailing notes already emitted by the excess)
 
+Notes affected by the rollback are handled as follows:
+
+- A note starting at or after the beat boundary → not played
+- A note still sounding across the beat boundary → stopped 5ms before the boundary regardless of its gate setting (the same length as the minimum Gate Off period in 7.8). A note starting less than 5ms before the boundary is stopped as soon as it starts
+- A note that stops sounding exactly at or before the beat boundary → unchanged. A gate 100% note ending exactly on the boundary connects to the next note in legato
+
 The internal implementation differs from the cell-based snap used by drums and CC (which works in `beats_per_step` units), but the user-visible meaning is identical.
 
 ```
@@ -1031,9 +1037,13 @@ The internal implementation differs from the cell-based snap used by drums and C
 //      → the following d:3 sounds from the start of beat 2
 bass c:3:8 | d:3:4
 
-// Overflow: 8th × 5 = 1.5 beats. `|` rolls back to the previous beat boundary, dropping the 5th c.
-//      → effectively plays as four c's (one beat) and d:3 sounds from the start of beat 2
-bass c:3:8 c c c c c | d:3:4
+// Overflow: 8th × 5 = 2.5 beats. `|` rolls back to the previous beat boundary, dropping the 5th c.
+//      → effectively plays as four c's (two beats) and d:3 sounds from the start of beat 3
+bass c:3:8 c c c c | d:3:4
+
+// Mid-note: a dotted quarter = 1.5 beats. `|` rolls back to the end of beat 1, and c stops 5ms before it.
+//      → d:3 sounds from the start of beat 2
+bass c:3:4. | d:3:4
 ```
 
 `|` only aligns in 1-beat units (the beat length specified by `time`). Combined with multi-line notation (Section 7.9), it is also useful for snapping the end of a line exactly to a beat boundary.
