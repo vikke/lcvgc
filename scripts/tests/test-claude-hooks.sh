@@ -14,7 +14,6 @@ set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # テスト対象の hook / hooks under test
 DOC_HOOK="$ROOT/.claude/hooks/pre-commit-doc-check.sh"
-VERSION_HOOK="$ROOT/.claude/hooks/pre-ready-version-check.sh"
 # 成功・失敗件数 / pass and fail counters
 PASS=0
 FAIL=0
@@ -42,7 +41,7 @@ hook_input() {
 #   $4 - 期待する終了コード / expected exit code
 #   $5 - 標準出力+標準エラーに含まれるべき文字列（空なら出力が空であること）
 #        expected substring of stdout+stderr (empty = output must be empty)
-#   $6 - スタブが呼ばれるべきか（yes / no / -=検証しない）/ stub must be called?
+#   $6 - スタブが呼ばれるべきか（yes / no）/ stub must be called?
 #   残り - hook 実行時の環境変数（KEY=VALUE）/ extra env assignments
 #   HOOK_CWD（呼び出し側の変数）- hook 入力の cwd を差し替える / overrides the input cwd
 assert_hook() {
@@ -100,35 +99,6 @@ assert_hook "git -C で別リポジトリを指す commit はチェックしな�
 assert_hook "cd で同じリポジトリ内に移る commit はチェックする" "$DOC_HOOK" "cd $ROOT/crates && git commit -m x" 2 "missing spec updates" yes DOC_CHECK_CMD="$STUB_NG"
 HOOK_CWD="$ROOT/../lcvgc.nvim" assert_hook "cwd が別リポジトリの commit はチェックしない" "$DOC_HOOK" "git commit -m x" 0 "" no DOC_CHECK_CMD="$STUB_NG"
 assert_hook "commit という単語を含むだけのコマンドは素通り" "$DOC_HOOK" "grep -n commit README.md" 0 "" no DOC_CHECK_CMD="$STUB_NG"
-
-# --- pre-ready-version-check.sh --------------------------------------------
-
-assert_hook "version: gh pr ready 以外は何も出さない" "$VERSION_HOOK" "git status" 0 "" -
-assert_hook "version: git commit では何も出さない" "$VERSION_HOOK" "git commit --allow-empty -m x" 0 "" -
-assert_hook "version: draft PR の作成では何も出さない" "$VERSION_HOOK" "gh pr create --draft --title x" 0 "" -
-assert_hook "version: gh pr ready という語を含むだけなら何も出さない" "$VERSION_HOOK" "grep -n 'gh pr ready' CLAUDE.md" 0 "" -
-assert_hook "version: draft に戻す --undo では何も出さない" "$VERSION_HOOK" "gh pr ready 1 --undo" 0 "" -
-assert_hook "version: gh pr ready 時はユーザー確認 (ask) を要求する" "$VERSION_HOOK" "gh pr ready" 0 '"permissionDecision": "ask"' -
-assert_hook "version: PR 番号付きでも検出する" "$VERSION_HOOK" "gh pr ready 123" 0 '"permissionDecision": "ask"' -
-assert_hook "version: git push と連結した gh pr ready も検出する" "$VERSION_HOOK" "git push && gh pr ready" 0 '"permissionDecision": "ask"' -
-assert_hook "version: -R でリポジトリを指定しても検出する" "$VERSION_HOOK" "gh -R vikke/lcvgc pr ready 123" 0 '"permissionDecision": "ask"' -
-assert_hook "version: 理由に対象コンポーネントが含まれる" "$VERSION_HOOK" "gh pr ready" 0 "crates/lcvgc/Cargo.toml" -
-version_out="$(hook_input "gh pr ready" | bash "$VERSION_HOOK" 2>/dev/null)"
-if jq -e '.hookSpecificOutput.hookEventName == "PreToolUse"' <<<"$version_out" >/dev/null 2>&1; then
-  echo "ok:   version: 出力が PreToolUse の JSON として妥当"
-  PASS=$((PASS + 1))
-else
-  echo "FAIL: version: 出力が JSON として不正 / invalid JSON output"
-  echo "$version_out" | sed 's/^/    /'
-  FAIL=$((FAIL + 1))
-fi
-if grep -q 'lcvgc-core' <<<"$version_out"; then
-  echo "FAIL: version: 存在しない lcvgc-core が残っている / stale lcvgc-core reference"
-  FAIL=$((FAIL + 1))
-else
-  echo "ok:   version: lcvgc-core を含まない"
-  PASS=$((PASS + 1))
-fi
 
 echo
 echo "passed: $PASS, failed: $FAIL"

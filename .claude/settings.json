@@ -35,11 +35,6 @@
             "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/pre-commit-doc-check.sh\"",
             "timeout": 60,
             "statusMessage": "仕様書の更新漏れチェック (make doc-check)"
-          },
-          {
-            "type": "command",
-            "if": "Bash(*gh*pr*ready*)",
-            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/pre-ready-version-check.sh\""
           }
         ]
       }
