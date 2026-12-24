@@ -36,6 +36,19 @@ on:
   pull_request:
     branches: [main]
 
+# 同じ PR に新しく push したら、実行中の古い CI をまるごとキャンセルする。
+# main への push は、ここでは実行ごとに別のグループにして止めない。release job が
+# `latest` を消した直後に止まると、作り直されないまま残るため。main で続けて
+# マージしたときの古い CI は、lint と build-and-test の job ごとの concurrency で止める。
+#
+# A new push to a PR cancels the whole CI run of its older commit. Pushes to main get
+# a group of their own here, because cancelling the release job right after it deletes
+# `latest` would leave the release missing. When merges follow each other, the older
+# run on main is stopped by the per-job concurrency of lint and build-and-test instead.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: write  # release job が tag / release を作成・更新するのに必要
 
@@ -48,6 +61,11 @@ env:
 
 jobs:
   lint:
+    # 同じブランチ（または PR）の新しい CI が始まったら、古い lint を止める。
+    # A newer run for the same branch or PR cancels the older lint.
+    concurrency:
+      group: ci-lint-${{ github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,6 +82,13 @@ jobs:
 
   build-and-test:
     needs: lint
+    # 新しい CI の build が始まったら、古い build を止める。止まった CI の release は
+    # 走らない。matrix の job 同士が止め合わないように、グループを target ごとに分ける。
+    # A newer run cancels the older build, and the release job of that run is skipped.
+    # One group per target, so that the matrix jobs do not cancel each other.
+    concurrency:
+      group: ci-build-${{ matrix.target }}-${{ github.ref }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
