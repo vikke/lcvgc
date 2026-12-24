@@ -625,4 +625,32 @@ mod tests {
             assert!(message.contains("'arp(up, 16)"), "{message}");
         }
     }
+
+    /// 音価 0 は診断が1件出て、文面に該当の記法が入る。
+    /// A zero note value yields one diagnostic that quotes the element.
+    #[test]
+    fn zero_note_value_is_reported_at_element() {
+        for (elements, fragment) in [
+            ("c:3:0", "'c:3:0"),
+            ("d cm7:4:0", "'cm7:4:0"),
+            ("d [c e g]:0", "'[c e g]:0"),
+            ("d r:0", "'r:0"),
+            ("(d c:3:0 e)*2", "'c:3:0 e)*2"),
+        ] {
+            let outcome = span_parse_source(&format!("clip a {{\n  bass {elements}\n}}"));
+            assert_eq!(outcome.errors.len(), 1, "{elements}");
+            let message = &outcome.errors[0].message;
+            assert!(message.contains(fragment), "{elements}: {message}");
+        }
+    }
+
+    /// 小さすぎる resolution は、文面にその数字が入る。
+    /// A resolution that is too small is quoted in the diagnostic.
+    #[test]
+    fn small_resolution_is_reported_at_number() {
+        let outcome = span_parse_source("clip d {\n  use tr808\n  resolution 0\n  bd x.\n}");
+        assert_eq!(outcome.errors.len(), 1);
+        let message = &outcome.errors[0].message;
+        assert!(message.contains("'0"), "{message}");
+    }
 }

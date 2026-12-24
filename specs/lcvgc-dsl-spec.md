@@ -688,8 +688,8 @@ clip lead_a [bars 1] {
   - When `sus` directly follows a natural note, as in `csus4`, it is read as "natural + sus" (C sus4). Write C# sus chords as `cssus4` / `c#sus4`
 - Chord names: `cm7`, `fM7`, `g7`, etc. (see Section 7.13 for the suffix list)
 - Octave: `0-9` — specified with `:` separator. Omission carries over the previous value
-- Duration: `1`=whole note, `2`=half note, `4`=quarter, `8`=eighth, `16`=sixteenth; dotted notes append `.` like `4.` or `8.`. Omission carries over the previous value
-- Rest: `r[:duration]` (duration carries over if omitted)
+- Duration: `1`=whole note, `2`=half note, `4`=quarter, `8`=eighth, `16`=sixteenth; dotted notes append `.` like `4.` or `8.`. Omission carries over the previous value. It must be an integer of 1 or more; `0` is a syntax error
+- Rest: `r[:duration]` (duration carries over if omitted; `r:0` is a syntax error)
 - Staccato: append `'` to the end of a note → `gate_staccato` is applied
 - Direct gate specification: append `gN` to the end of a note → plays with gate ratio N%
 
@@ -1143,7 +1143,7 @@ clip arp_d [bars 1] {
 ```
 
 - Direction: `up` (ascending), `down` (descending), `updown` (up and back down), `random`
-- Step: `4`, `8`, `16`, `32`, `64`, etc. Write a dotted value as `16.`. It cannot be omitted
+- Step: `4`, `8`, `16`, `32`, `64`, etc. Write a dotted value as `16.`. It cannot be omitted, and `0` is a syntax error
 - Whitespace is allowed inside the parentheses: `arp( up : 16 )`
 
 #### How lengths are determined
@@ -1180,7 +1180,7 @@ The former `arp(up, 16)` and `arp(up)` are now syntax errors.
 
 ### 7.15 Drums (Step Sequencer Notation)
 
-Use `use` to specify a kit and `resolution` to set the note resolution per character.
+Use `use` to specify a kit and `resolution` to set the note resolution per character. `resolution` must be 4 or more; 3 or less is a syntax error.
 
 ```
 clip drums_a [bars 1] {

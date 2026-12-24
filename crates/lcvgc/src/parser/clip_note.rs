@@ -6,7 +6,9 @@ use crate::ast::clip_note::NoteEvent;
 use crate::ast::doc::{ExampleRender, KeywordList, SyntaxDoc};
 use crate::domain::chord::ChordSuffix;
 use crate::domain::pitch::NoteName;
-use crate::parser::common::{natural_note_name, note_name, parse_u16, parse_u8};
+use crate::parser::common::{
+    natural_note_name, note_name, parse_note_value, parse_u8, relocate_failure,
+};
 
 /// 最長一致戦略でコードサフィックスをパースする。
 /// nomの21要素タプル制限内に収めるため、2つのネストされたalt()呼び出しに分割。
@@ -88,7 +90,7 @@ fn parse_oct_dur(input: &str) -> IResult<&str, (Option<u8>, Option<u16>, bool)> 
     if second_colon.is_some() {
         // ::dur のパース
         // ::dur
-        let (input, dur) = parse_u16(input)?;
+        let (input, dur) = parse_note_value(input)?;
         let (input, dotted) = opt(tag("."))(input)?;
         return Ok((input, (None, Some(dur), dotted.is_some())));
     }
@@ -107,7 +109,7 @@ fn parse_oct_dur(input: &str) -> IResult<&str, (Option<u8>, Option<u16>, bool)> 
 
     // デュレーションをパース
     // Parse duration
-    let (input, dur) = parse_u16(input)?;
+    let (input, dur) = parse_note_value(input)?;
     let (input, dotted) = opt(tag("."))(input)?;
     Ok((input, (Some(oct), Some(dur), dotted.is_some())))
 }
@@ -127,7 +129,7 @@ fn parse_rest(input: &str) -> IResult<&str, NoteEvent> {
             },
         ));
     }
-    let (input, dur) = parse_u16(input)?;
+    let (input, dur) = parse_note_value(input)?;
     let (input, dotted) = opt(tag("."))(input)?;
     Ok((
         input,
@@ -141,7 +143,27 @@ fn parse_rest(input: &str) -> IResult<&str, NoteEvent> {
 /// ノートイベントをパースする: 単音、コード名、または休符。
 ///
 /// Parse a note event: single note, chord name, or rest.
+///
+/// # Arguments
+/// * `input` - 音符または休符から始まる入力 / Input starting at a note or a rest
+///
+/// # Returns
+/// 残りの入力とノートイベント / The remaining input and the note event
+///
+/// # Errors
+/// - 音符でも休符でもない場合は `nom::Err::Error`
+///   / `nom::Err::Error` when the input is neither a note nor a rest
+/// - 音価が 0 または大きすぎる場合は、`input` の先頭を指す `nom::Err::Failure`
+///   / `nom::Err::Failure` at `input` when the note value is 0 or too large
 pub fn parse_note_event(input: &str) -> IResult<&str, NoteEvent> {
+    parse_rest_or_pitch(input).map_err(|e| relocate_failure(e, input))
+}
+
+/// 休符、単音、コード名の順に試す。`Failure` の位置は使えない音価の数字を指す。
+///
+/// Try a rest, then a single note or chord name. A `Failure` points at the
+/// number of the invalid note value.
+fn parse_rest_or_pitch(input: &str) -> IResult<&str, NoteEvent> {
     // まず休符を試みる
     // Try rest first
     if input.starts_with('r') && !input.starts_with("r#") {
@@ -151,8 +173,11 @@ pub fn parse_note_event(input: &str) -> IResult<&str, NoteEvent> {
         // Could be rest, but 'r' is not a valid note name in our system
         // Actually check: if next char after 'r' is colon, space, end, or nothing note-like
         // In our NoteName there's no 'r', so parse_rest should work
-        if let Ok(result) = parse_rest(input) {
-            return Ok(result);
+        // 使えない音価 (`Failure`) は、音名として読み直さずそのまま返す。
+        // An invalid note value (`Failure`) is returned rather than retried as a note.
+        match parse_rest(input) {
+            Err(nom::Err::Error(_)) => {}
+            result => return result,
         }
     }
 
@@ -607,5 +632,58 @@ mod tests {
     fn docs_examples_parse() {
         assert!(!DOCS.is_empty());
         crate::parser::assert_docs_parse(DOCS);
+    }
+
+    /// 音価 0 と桁あふれは、要素の先頭を指す `Failure` になる。
+    /// A zero or overflowing note value is a `Failure` at the start of the element.
+    #[test]
+    fn invalid_note_value_fails_at_element_start() {
+        for input in [
+            "c:3:0",
+            "c:3:0.",
+            "c::0",
+            "c:3:00 d",
+            "cm7:4:0",
+            "cm7::0",
+            "r:0",
+            "r:0.",
+            "c:3:99999",
+            "r:99999",
+        ] {
+            match parse_note_event(input) {
+                Err(nom::Err::Failure(e)) => assert_eq!(e.input, input),
+                other => panic!("{input}: {other:?}"),
+            }
+        }
+    }
+
+    /// オクターブの 0 は有効な値なので、今までどおり読める。
+    /// Zero is a valid octave and is still accepted.
+    #[test]
+    fn octave_zero_is_accepted() {
+        for (input, expected_duration) in [("c:0", None), ("c:0:4", Some(4))] {
+            match parse_note_event(input) {
+                Ok((
+                    "",
+                    NoteEvent::Single {
+                        octave: Some(0),
+                        duration,
+                        ..
+                    },
+                )) => assert_eq!(duration, expected_duration, "{input}"),
+                other => panic!("{input}: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            parse_note_event("cm7:0"),
+            Ok((
+                "",
+                NoteEvent::ChordName {
+                    octave: Some(0),
+                    duration: None,
+                    ..
+                }
+            ))
+        ));
     }
 }

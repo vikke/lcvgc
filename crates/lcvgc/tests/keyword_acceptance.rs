@@ -1542,7 +1542,10 @@ fn drum_clip_body() {
             &[r#"Error @"x 16\n}""#],
         ),
         ("clip c {\n use k\n resolution\n}", &[r#"Error @"}""#]),
-        ("clip c {\n use k\n resolution 2\n}", &[r#"Failure @"\n}""#]),
+        (
+            "clip c {\n use k\n resolution 2\n}",
+            &[r#"Failure @"2\n}""#],
+        ),
         ("clip c {\n use k\n bd x...\n}", &[r#"Error @"bd x...\n}""#]),
         (
             "clip c {\n resolution 16\n use k\n}",
