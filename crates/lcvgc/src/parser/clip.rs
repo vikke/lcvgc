@@ -14,7 +14,7 @@ use crate::parser::clip_drum::{
 use crate::parser::clip_note::parse_note_event;
 use crate::parser::clip_options::parse_clip_options;
 use crate::parser::clip_repetition::parse_repetition;
-use crate::parser::common::{identifier, parse_u16, ws, ws1};
+use crate::parser::common::{identifier, parse_note_value, parse_u16, relocate_failure, ws, ws1};
 
 /// clip 本体がドラム clip かどうかを先読みで判定する。
 ///
@@ -200,6 +200,9 @@ fn parse_pitched_body(mut input: &str) -> IResult<&str, PitchedClipBody> {
                         ) || (after.starts_with('g') || after.starts_with('v'))
                             && after.chars().nth(1).is_some_and(|c| c.is_ascii_digit())
                     }
+                    // 使えない音価は楽器名ではなく音符の誤りなので、行を終えずに報告する。
+                    // An invalid note value is a mistake in a note, not an instrument name.
+                    Err(e @ nom::Err::Failure(_)) => return Err(e),
                     Err(_) => false,
                 };
                 if !note_token_ok {
@@ -300,8 +303,15 @@ pub(crate) fn consume_dash_divider(input: &str) -> Option<&str> {
     }
 }
 
+/// 角括弧の和音 `[音名 音名 ...]:音価` をパースする。
+///
 /// Parse a chord bracket: `[note1 note2 ...]:dur`
+///
+/// # Errors
+/// 音価が 0 または大きすぎる場合は、`[` を指す `nom::Err::Failure`
+/// `nom::Err::Failure` at `[` when the note value is 0 or too large
 fn parse_chord_bracket(input: &str) -> IResult<&str, PitchedElement> {
+    let chord_start = input;
     let (input, _) = char('[')(input)?;
     let mut notes = Vec::new();
     let mut current = input;
@@ -328,7 +338,7 @@ fn parse_chord_bracket(input: &str) -> IResult<&str, PitchedElement> {
     // Parse :duration
     let (current, dur) = if current.starts_with(':') {
         let (r, _) = char(':')(current)?;
-        let (r, d) = parse_u16(r)?;
+        let (r, d) = parse_note_value(r).map_err(|e| relocate_failure(e, chord_start))?;
         (r, Some(d))
     } else {
         (current, None)
@@ -431,6 +441,7 @@ fn parse_drum_body(input: &str) -> IResult<&str, DrumClipBody> {
     let (input, _) = ws(input)?;
     let (input, _) = tag(DrumClipKeyword::Resolution.keyword())(input)?;
     let (input, _) = ws1(input)?;
+    let resolution_start = input;
     let (input, resolution) = parse_u16(input)?;
 
     // resolution < 4 だと beats_per_step = resolution/4 = 0 となり、
@@ -443,7 +454,7 @@ fn parse_drum_body(input: &str) -> IResult<&str, DrumClipBody> {
     // panics downstream in `expand_pipe_cells`. Reject it here as a parse error.
     if resolution < 4 {
         return Err(nom::Err::Failure(nom::error::Error::new(
-            input,
+            resolution_start,
             nom::error::ErrorKind::Verify,
         )));
     }
@@ -790,7 +801,13 @@ fn parse_one_pitched_element(input: &str) -> IResult<&str, Option<PitchedElement
 
     // ノートイベント（単音またはコード名）+ サフィックス + arp
     // Note event (single note or chord name) + suffix + arpeggio
-    if let Ok((r, note)) = parse_note_event(input) {
+    // 音符でない場合 (`Error`) だけ「要素なし」とし、使えない音価 (`Failure`) は伝える。
+    // Only a non-note (`Error`) means "no element"; an invalid note value propagates.
+    let note_event = match parse_note_event(input) {
+        Err(e @ nom::Err::Failure(_)) => return Err(e),
+        result => result.ok(),
+    };
+    if let Some((r, note)) = note_event {
         let (r, suffix) = crate::parser::clip_articulation::parse_note_suffix(r)?;
         let art = suffix.articulation;
         let vel = suffix.velocity;
@@ -1068,6 +1085,19 @@ mod tests {
         }
     }
 
+    /// 小さすぎる resolution の失敗位置は、数字の先頭を指す。
+    /// A resolution that is too small fails at the number itself.
+    #[test]
+    fn small_drum_resolution_fails_at_number() {
+        for res in ["0", "3"] {
+            let input = format!("clip d {{\n  use tr808\n  resolution {res}\n  bd x.\n}}");
+            match parse_clip(&input) {
+                Err(nom::Err::Failure(e)) => assert_eq!(e.input, format!("{res}\n  bd x.\n}}")),
+                other => panic!("{res}: {other:?}"),
+            }
+        }
+    }
+
     /// resolution が 4 以上なら従来通りパース成功すること（境界値 4 の確認）。
     /// Verifies resolution == 4 (the minimum valid value) still parses.
     #[test]
@@ -1215,6 +1245,79 @@ mod tests {
                 other => panic!("{elements}: {other:?}"),
             }
         }
+    }
+
+    /// 使えない音価は、本文でも繰り返しの中でもエラーになり、その要素の先頭を指す。
+    /// 繰り返しの中身が黙って消えないことも確かめる。
+    ///
+    /// An invalid note value fails at the start of its element, in repetitions
+    /// too, instead of silently dropping the content of the repetition.
+    #[test]
+    fn invalid_note_value_fails_at_element() {
+        for (elements, at) in [
+            ("c:3:0", "c:3:0\n}"),
+            ("c:3:4 d:3:0 e", "d:3:0 e\n}"),
+            ("c:3:4 cm7::0 e", "cm7::0 e\n}"),
+            ("c:3:4 r:0 e", "r:0 e\n}"),
+            ("c:3:0'", "c:3:0'\n}"),
+            ("c:3:0v90g50", "c:3:0v90g50\n}"),
+            ("[c e g]:0", "[c e g]:0\n}"),
+            ("c [c e g]:0. d", "[c e g]:0. d\n}"),
+            ("[c e g]:99999", "[c e g]:99999\n}"),
+            ("cm7:4:0 arp(up:16)", "cm7:4:0 arp(up:16)\n}"),
+            ("[c e]:0 arp(up:16)", "[c e]:0 arp(up:16)\n}"),
+            ("cm7:4:4 arp(up:0)", "arp(up:0)\n}"),
+            ("(c:3:0 d)*2", "c:3:0 d)*2\n}"),
+            ("(c:3:4 r:0)*2 e", "r:0)*2 e\n}"),
+            ("([c e]:0)*2", "[c e]:0)*2\n}"),
+            ("((c:3:0)*2)*2", "c:3:0)*2)*2\n}"),
+            ("(c:3:4 d:3:99999 e)*2", "d:3:99999 e)*2\n}"),
+        ] {
+            let input = format!("clip t {{\n  bass {elements}\n}}");
+            match parse_clip(&input) {
+                Err(nom::Err::Failure(e)) => assert_eq!(e.input, at, "{elements}"),
+                other => panic!("{elements}: {other:?}"),
+            }
+        }
+    }
+
+    /// 角括弧の中の 0 と、音価を省いた `:0` はオクターブなので通る。
+    /// A 0 inside brackets, or without a note value, is an octave and is accepted.
+    #[test]
+    fn octave_zero_is_accepted_in_clip() {
+        for (elements, count) in [("[c:0 e]:4", 1), ("c:0 cm7:0 c:0:4", 3), ("(c:0 d)*2", 1)] {
+            assert_eq!(first_line_elements(elements).len(), count, "{elements}");
+        }
+    }
+
+    /// 音名で始まる楽器名や CC の行は、これまでどおり新しい行として読む。
+    /// Lines starting with a note-like instrument name or a CC target still
+    /// begin a new line.
+    #[test]
+    fn note_like_instrument_names_still_start_new_lines() {
+        let input = "clip t {\n  lead c:5:4 d\n  bass c:3:4\n  cello e:3:4 r:4\n  \
+                     rhodes cm7:4:4\n  bass.cutoff 0 10\n  ebass f:2:4\n}";
+        let (rest, clip) = parse_clip(input).unwrap();
+        assert_eq!(rest, "");
+        let ClipBody::Pitched(body) = &clip.body else {
+            panic!("expected pitched");
+        };
+        let lines: Vec<_> = body
+            .lines
+            .iter()
+            .map(|line| (line.instrument.as_str(), line.elements.len()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("lead", 2),
+                ("bass", 1),
+                ("cello", 2),
+                ("rhodes", 1),
+                ("ebass", 1)
+            ]
+        );
+        assert_eq!(body.cc_automations.len(), 1);
     }
 
     /// CCタイム形式を含むピッチドクリップのパーステスト

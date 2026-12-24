@@ -3,7 +3,7 @@ use nom::{Err, IResult};
 
 use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection, PitchedClipKeyword};
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
-use crate::parser::common::{keyword, parse_u16};
+use crate::parser::common::{keyword, parse_note_value};
 
 /// 先頭の空白文字を除去する。
 /// Trim leading whitespace.
@@ -76,10 +76,7 @@ fn parse_arguments(input: &str) -> Option<(&str, Arpeggio)> {
 /// 1音の音価をパースする。直後の `.` は付点。0 は音価にならないので拒否する。
 /// Parse a step note value. A `.` right after it makes it dotted; 0 is rejected.
 fn parse_step(input: &str) -> Option<(&str, u16, bool)> {
-    let (input, step) = parse_u16(input).ok()?;
-    if step == 0 {
-        return None;
-    }
+    let (input, step) = parse_note_value(input).ok()?;
     match input.strip_prefix('.') {
         Some(rest) => Some((rest, step, true)),
         None => Some((input, step, false)),

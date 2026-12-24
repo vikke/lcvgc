@@ -3,6 +3,7 @@ use nom::{
     bytes::complete::{tag, take_while, take_while1},
     character::complete::{char, digit1, multispace1, one_of},
     combinator::{map, map_opt, map_res, opt, value},
+    error::{Error, ErrorKind},
     multi::many0,
     IResult,
 };
@@ -261,6 +262,57 @@ pub fn parse_u8(input: &str) -> IResult<&str, u8> {
 /// Parse a u16 integer.
 pub fn parse_u16(input: &str) -> IResult<&str, u16> {
     map_res(digit1, |s: &str| s.parse::<u16>())(input)
+}
+
+/// 音価の数字をパースする。付点は含まない。
+///
+/// 数字があるのに音価として使えない場合は、後続の処理が別の構文として読み直さない
+/// ように `Failure` にする。
+///
+/// Parse the number of a note value, without the dot.
+///
+/// A number that cannot be a note value is a `Failure`, so that callers do not
+/// go on to try it as other syntax.
+///
+/// # Arguments
+/// * `input` - 音価の数字から始まる入力 / Input starting at the number
+///
+/// # Returns
+/// 残りの入力と 1 以上の音価 / The remaining input and a note value of 1 or more
+///
+/// # Errors
+/// - 数字が無い場合は `nom::Err::Error` / `nom::Err::Error` when there is no digit
+/// - 0 または `u16` に収まらない場合は、数字の先頭を指す `nom::Err::Failure`
+///   / `nom::Err::Failure` at the number when it is 0 or does not fit in `u16`
+pub fn parse_note_value(input: &str) -> IResult<&str, u16> {
+    let (rest, digits) = digit1(input)?;
+    match digits.parse::<u16>() {
+        Ok(value) if value > 0 => Ok((rest, value)),
+        _ => Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify))),
+    }
+}
+
+/// `Failure` の位置を `at` に付け替える。`Error` はそのまま返す。
+///
+/// 要素の途中で見つかった誤りを、要素全体が診断に出る位置で報告するために使う。
+///
+/// Move a `Failure` to `at`, leaving an `Error` as it is. Used to report a
+/// mistake found inside an element at a position that shows the whole element.
+///
+/// # Arguments
+/// * `err` - 元のエラー / The original error
+/// * `at` - 新しい失敗位置から始まる入力 / Input starting at the new position
+///
+/// # Returns
+/// 位置を付け替えたエラー / The error with its position replaced
+pub fn relocate_failure<'a>(
+    err: nom::Err<Error<&'a str>>,
+    at: &'a str,
+) -> nom::Err<Error<&'a str>> {
+    match err {
+        nom::Err::Failure(e) => nom::Err::Failure(Error::new(at, e.code)),
+        other => other,
+    }
 }
 
 /// 1つ以上の空白文字（およびコメント）を消費する
@@ -707,5 +759,38 @@ mod tests {
     fn docs_examples_parse() {
         assert!(!DOCS.is_empty());
         crate::parser::assert_docs_parse(DOCS);
+    }
+
+    /// 1 以上の音価はそのまま読める。
+    /// Note values of 1 or more are read as they are.
+    #[test]
+    fn note_value_accepts_one_or_more() {
+        for (input, rest, expected) in [("1", "", 1), ("4.", ".", 4), ("16 c", " c", 16)] {
+            assert_eq!(parse_note_value(input), Ok((rest, expected)), "{input}");
+        }
+    }
+
+    /// 0 と桁あふれは、数字の先頭を指す `Failure` になる。
+    /// Zero and overflow are a `Failure` located at the number.
+    #[test]
+    fn note_value_rejects_zero_and_overflow_at_number() {
+        for input in ["0", "00", "0. c", "99999"] {
+            match parse_note_value(input) {
+                Err(nom::Err::Failure(e)) => assert_eq!(e.input, input),
+                other => panic!("{input}: {other:?}"),
+            }
+        }
+    }
+
+    /// 数字が無い入力は、別の構文を試せるように `Error` のままにする。
+    /// Input without digits stays an `Error` so that other syntax can be tried.
+    #[test]
+    fn note_value_without_digits_is_recoverable() {
+        for input in ["", "c", ".4"] {
+            assert!(
+                matches!(parse_note_value(input), Err(nom::Err::Error(_))),
+                "{input}"
+            );
+        }
     }
 }

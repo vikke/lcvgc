@@ -556,6 +556,50 @@ mod tests {
         }
     }
 
+    /// 音価 0 の clip を再生するソース。
+    /// A source that plays a clip containing a zero note value.
+    const ZERO_NOTE_VALUE_SOURCE: &str = "device d {\n  port v\n}\n\
+        instrument bass {\n  device d\n  channel 1\n}\n\
+        clip a {\n  bass c:3:0\n}\n\
+        scene s {\n  a\n}\n\
+        play s\n";
+
+    /// 統合: 音価 0 の eval は panic せず、構文エラーのレスポンスになる。
+    /// Integration: evaluating a zero note value returns a syntax error, not a panic.
+    #[tokio::test]
+    async fn handle_eval_zero_note_value_is_parse_error() {
+        let ev = Arc::new(Mutex::new(Evaluator::new(120.0)));
+        let req = Request::Eval {
+            source: ZERO_NOTE_VALUE_SOURCE.into(),
+        };
+        let resp = handle_request(&ev, req).await;
+        assert!(!resp.success);
+        let error = resp.error.unwrap();
+        assert!(!error.contains("panicked"), "{error}");
+        assert!(error.contains("c:3:0"), "{error}");
+    }
+
+    /// 統合: 音価 0 は LSP 診断に1件出る。
+    /// Integration: a zero note value is reported as one LSP diagnostic.
+    #[tokio::test]
+    async fn handle_lsp_diagnostics_zero_note_value() {
+        let ev = Arc::new(Mutex::new(Evaluator::new(120.0)));
+        let source = ZERO_NOTE_VALUE_SOURCE.split("scene").next().unwrap();
+        let req = Request::LspDiagnostics {
+            source: source.into(),
+            include_sources: None,
+        };
+        let resp = handle_request(&ev, req).await;
+        assert!(resp.success);
+        match resp.lsp.unwrap() {
+            super::super::protocol::LspResult::Diagnostics { items } => {
+                assert_eq!(items.len(), 1, "{items:?}");
+                assert!(items[0].message.contains("c:3:0"), "{items:?}");
+            }
+            _ => panic!("Expected Diagnostics"),
+        }
+    }
+
     /// 統合: 壊れたドラム clip の診断後、修正済みソースを再診断すると診断が
     /// 空になり「エラー表示が消える」ことを検証する。
     /// Integration: after a broken request, re-diagnosing fixed source clears it.
