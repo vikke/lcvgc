@@ -56,7 +56,7 @@ fn describe_clip(clip: &ClipDef) -> String {
                         .filter_map(|e| match e {
                             PitchedElement::ChordBracket { arpeggio, .. }
                             | PitchedElement::Note(NoteEvent::ChordName { arpeggio, .. }, _, _) => {
-                                arpeggio.map(|a| (a.direction, a.resolution))
+                                arpeggio.map(|a| (a.direction, a.step, a.step_dotted))
                             }
                             _ => None,
                         })
@@ -1393,93 +1393,102 @@ fn clip_options() {
     assert_cases(CASES, trace);
 }
 
-/// arp(方向, 音価)。
-/// arp(direction, step).
+/// arp(方向:音価)。`arp(` まで読めたら、以降の誤りは `Failure` になる。
+/// arp(direction:step). Once `arp(` is read, any mistake is a `Failure`.
 #[test]
 fn arpeggio() {
     const CASES: &[Case] = &[
         (
+            "clip c {\n lead cm7:4:1 arp(up:8)\n}",
+            &[
+                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(Up, 8, false)]"] rest="""#,
+            ],
+        ),
+        (
+            "clip c {\n lead cm7:4:1 arp(down:8)\n}",
+            &[
+                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(Down, 8, false)]"] rest="""#,
+            ],
+        ),
+        (
+            "clip c {\n lead cm7:4:1 arp(updown:8)\n}",
+            &[
+                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(UpDown, 8, false)]"] rest="""#,
+            ],
+        ),
+        (
+            "clip c {\n lead cm7:4:1 arp(random:8)\n}",
+            &[
+                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(Random, 8, false)]"] rest="""#,
+            ],
+        ),
+        (
+            "clip c {\n lead cm7:4:1 arp( up : 16. )\n}",
+            &[
+                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(Up, 16, true)]"] rest="""#,
+            ],
+        ),
+        (
+            "clip c {\n lead cm7:4:1 arp (up:8)\n}",
+            &[
+                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(Up, 8, false)]"] rest="""#,
+            ],
+        ),
+        (
             "clip c {\n lead cm7:4:1 arp(up)\n}",
-            &[
-                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(Up, None)]"] rest="""#,
-            ],
+            &[r#"Failure @"arp(up)\n}""#],
         ),
         (
-            "clip c {\n lead cm7:4:1 arp(down)\n}",
-            &[
-                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(Down, None)]"] rest="""#,
-            ],
+            "clip c {\n lead cm7:4:1 arp(up,8)\n}",
+            &[r#"Failure @"arp(up,8)\n}""#],
         ),
         (
-            "clip c {\n lead cm7:4:1 arp(updown)\n}",
-            &[
-                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(UpDown, None)]"] rest="""#,
-            ],
+            "clip c {\n lead cm7:4:1 arp(up:)\n}",
+            &[r#"Failure @"arp(up:)\n}""#],
         ),
         (
-            "clip c {\n lead cm7:4:1 arp(random)\n}",
-            &[
-                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(Random, None)]"] rest="""#,
-            ],
+            "clip c {\n lead cm7:4:1 arp(up:0)\n}",
+            &[r#"Failure @"arp(up:0)\n}""#],
         ),
         (
-            "clip c {\n lead cm7:4:1 arp(updown,8)\n}",
-            &[
-                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(UpDown, Some(8))]"] rest="""#,
-            ],
+            "clip c {\n lead cm7:4:1 arp(upx:8)\n}",
+            &[r#"Failure @"arp(upx:8)\n}""#],
         ),
         (
-            "clip c {\n lead cm7:4:1 arp( up , 16 )\n}",
-            &[
-                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(Up, Some(16))]"] rest="""#,
-            ],
+            "clip c {\n lead cm7:4:1 arp(updownx:8)\n}",
+            &[r#"Failure @"arp(updownx:8)\n}""#],
         ),
         (
-            "clip c {\n lead cm7:4:1 arp (up)\n}",
-            &[
-                r#"Ok Clip c bars=None time=None scale=None shift=0 pitched lines=["lead:1 arps=[(Up, None)]"] rest="""#,
-            ],
+            "clip c {\n lead cm7:4:1 arp(downup:8)\n}",
+            &[r#"Failure @"arp(downup:8)\n}""#],
         ),
         (
-            "clip c {\n lead cm7:4:1 arp(upx)\n}",
-            &[r#"Error @"(upx)\n}""#],
-        ),
-        (
-            "clip c {\n lead cm7:4:1 arp(updownx)\n}",
-            &[r#"Error @"(updownx)\n}""#],
-        ),
-        (
-            "clip c {\n lead cm7:4:1 arp(downup)\n}",
-            &[r#"Error @"(downup)\n}""#],
-        ),
-        (
-            "clip c {\n lead cm7:4:1 arp(randomx)\n}",
-            &[r#"Error @"(randomx)\n}""#],
+            "clip c {\n lead cm7:4:1 arp(randomx:8)\n}",
+            &[r#"Failure @"arp(randomx:8)\n}""#],
         ),
         (
             "clip c {\n lead cm7:4:1 arp(up8)\n}",
-            &[r#"Error @"(up8)\n}""#],
+            &[r#"Failure @"arp(up8)\n}""#],
         ),
         (
             "clip c {\n lead cm7:4:1 arp(up 8)\n}",
-            &[r#"Error @"(up 8)\n}""#],
+            &[r#"Failure @"arp(up 8)\n}""#],
         ),
         (
-            "clip c {\n lead cm7:4:1 arp(up,)\n}",
-            &[r#"Error @"(up,)\n}""#],
-        ),
-        ("clip c {\n lead cm7:4:1 arp()\n}", &[r#"Error @"()\n}""#]),
-        (
-            "clip c {\n lead cm7:4:1 arp(foo)\n}",
-            &[r#"Error @"(foo)\n}""#],
+            "clip c {\n lead cm7:4:1 arp()\n}",
+            &[r#"Failure @"arp()\n}""#],
         ),
         (
-            "clip c {\n lead cm7:4:1 arp(UP)\n}",
-            &[r#"Error @"(UP)\n}""#],
+            "clip c {\n lead cm7:4:1 arp(foo:8)\n}",
+            &[r#"Failure @"arp(foo:8)\n}""#],
         ),
         (
-            "clip c {\n lead cm7:4:1 arpx(up)\n}",
-            &[r#"Error @"(up)\n}""#],
+            "clip c {\n lead cm7:4:1 arp(UP:8)\n}",
+            &[r#"Failure @"arp(UP:8)\n}""#],
+        ),
+        (
+            "clip c {\n lead cm7:4:1 arpx(up:8)\n}",
+            &[r#"Error @"(up:8)\n}""#],
         ),
         (
             "clip c {\n lead cm7:4:1 arp\n}",

@@ -7,8 +7,8 @@ keyword_enum! {
     /// 音程 clip の行内で使うキーワード
     /// Keywords used within the lines of a pitched clip
     pub enum PitchedClipKeyword {
-        /// アルペジオ指定 `arp(方向, 音価)`
-        /// Arpeggio specification `arp(direction, step)`
+        /// アルペジオ指定 `arp(方向:音価)`
+        /// Arpeggio specification `arp(direction:step)`
         Arp => "arp", reserved: true, "アルペジオ";
     }
 }
@@ -32,17 +32,20 @@ keyword_enum! {
     }
 }
 
-/// アルペジオ設定（方向と任意の音価）
-/// Arpeggio settings (direction and optional per-step duration)
+/// アルペジオ設定（方向と1音の長さ）。全体の長さは和音側の音価が決める。
+/// Arpeggio settings (direction and step length). The chord's own duration
+/// decides the total length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Arpeggio {
     /// アルペジオの方向
     /// Direction of the arpeggio
     pub direction: ArpeggioDirection,
-    /// 1音あたりの音価（例: 16 = 16分音符）。`None` の場合は和音側の duration を採用する。
-    /// Per-step duration (e.g. 16 = sixteenth note). When `None` the chord-side
-    /// duration is used as the per-step duration.
-    pub resolution: Option<u16>,
+    /// 構成音1音の音価（例: 16 = 16分音符）。1 以上
+    /// Note value of one step (e.g. 16 = sixteenth note). At least 1
+    pub step: u16,
+    /// 1音の音価に付点が付くか。和音側の付点とは独立
+    /// Whether the step is dotted, independently of the chord's own dot
+    pub step_dotted: bool,
 }
 
 #[cfg(test)]

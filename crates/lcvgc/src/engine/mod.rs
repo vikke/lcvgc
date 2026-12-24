@@ -1,3 +1,4 @@
+pub mod arpeggio;
 pub mod clock;
 pub mod compiler;
 pub mod config;
@@ -7,6 +8,7 @@ pub mod evaluator;
 pub mod midi_sink;
 pub mod playback;
 pub mod player;
+pub mod random_choice;
 pub mod registry;
 pub mod resolver;
 pub mod scene_runner;

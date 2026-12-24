@@ -117,9 +117,9 @@ pub enum CompletionContext {
     /// `arp(` 直後: アルペジオ方向 (up / down / updown / random) を提案
     /// After `arp(`: suggest arpeggio directions.
     AfterArpOpen,
-    /// `arp(<direction>, ` 直後: 主要音価 (4 / 8 / 16 / 32) を提案
-    /// After `arp(<direction>, `: suggest common note resolutions.
-    AfterArpComma,
+    /// `arp(<direction>:` 直後: 主要音価 (4 / 8 / 16 / 32 / 64) を提案
+    /// After `arp(<direction>:`: suggest common step lengths.
+    AfterArpColon,
 }
 
 /// 位置 `start` から始まるコメントの終わりを返す
@@ -640,16 +640,16 @@ fn parse_clip_bracket_option(
     }
 }
 
-/// 行頭からカーソルまでのテキストを見て、`arp(` 直後 / `arp(<dir>, ` 直後を判定する。
+/// 行頭からカーソルまでのテキストを見て、`arp(` 直後 / `arp(<dir>:` 直後を判定する。
 ///
 /// - `arp(` の `(` 以降にカーソル位置で **方向トークンが完成していない** 場合 →
 ///   `AfterArpOpen`
-/// - `arp(<direction>,` の `,` 以降に未確定の数値しか無い場合 → `AfterArpComma`
+/// - `arp(<direction>:` の `:` 以降に未確定の数値しか無い場合 → `AfterArpColon`
 ///
 /// それ以外（既に方向や数値が完成している、`)` で閉じている等）は `None`。
 ///
 /// Inspect the line text up to the cursor and decide whether we are right
-/// after `arp(` (direction completion) or after `arp(<dir>,` (resolution
+/// after `arp(` (direction completion) or after `arp(<dir>:` (step length
 /// completion).
 fn detect_arp_completion(line: &str) -> Option<CompletionContext> {
     // 直近の `arp(` を探す。複数 arp が同じ行にある場合は最後のものを採用。
@@ -659,18 +659,17 @@ fn detect_arp_completion(line: &str) -> Option<CompletionContext> {
     if after_open.contains(')') {
         return None;
     }
-    // `,` で区切る（最大1個まで意味あり）
-    if let Some(comma_pos) = after_open.find(',') {
-        let after_comma = &after_open[comma_pos + 1..];
-        // カンマ以降に空白以外で英字が現れていれば、ユーザーが何かを書き始めている。
-        // 数値だけ書きかけのケース（例: "8"）も補完を出して問題ないため、
-        // 「アルファベットを含む = 補完を返さない」程度の素朴な判定にする。
-        if after_comma.chars().any(|c| c.is_ascii_alphabetic()) {
+    if let Some((_, after_colon)) = after_open.split_once(':') {
+        // `:` 以降に英字が現れていれば、音価ではない何かを書いているので補完しない。
+        // 書きかけの数値（例: "8"）には補完を出して問題ない。
+        // Letters after `:` are not a step length, so offer nothing. A partly
+        // typed number is fine.
+        if after_colon.chars().any(|c| c.is_ascii_alphabetic()) {
             return None;
         }
-        Some(CompletionContext::AfterArpComma)
+        Some(CompletionContext::AfterArpColon)
     } else {
-        // `(` の後にまだカンマが無い → 方向トークンの位置
+        // `(` の後にまだ `:` が無い → 方向トークンの位置
         // ユーザーが既に方向を書き始めていても、補完候補は同じ 4 件で問題ない。
         Some(CompletionContext::AfterArpOpen)
     }
@@ -995,7 +994,7 @@ pub fn build_completion_items(ctx: &CompletionContext, registry: &Registry) -> V
 
         CompletionContext::AfterArpOpen => CompletionProvider::arpeggio_direction_completions(),
 
-        CompletionContext::AfterArpComma => CompletionProvider::arpeggio_resolution_completions(),
+        CompletionContext::AfterArpColon => CompletionProvider::arpeggio_step_completions(),
     }
 }
 
@@ -1709,26 +1708,29 @@ mod tests {
         );
     }
 
-    /// `arp(up, ` 直後では AfterArpComma コンテキストになる。
-    /// After `arp(<dir>, ` the context must be AfterArpComma.
+    /// `arp(up:` 直後では AfterArpColon コンテキストになる。
+    /// After `arp(<dir>:` the context must be AfterArpColon.
     #[test]
-    fn ctx_after_arp_comma() {
-        let src = "clip arp_clip [bars 1] {\n  bass cm arp(up, ";
+    fn ctx_after_arp_colon() {
+        let src = "clip arp_clip [bars 1] {\n  bass cm arp(up:";
         assert_eq!(
             determine_completion_context(src, src.len()),
-            CompletionContext::AfterArpComma
+            CompletionContext::AfterArpColon
         );
     }
 
-    /// `arp(random,` のように空白なしカンマ直後でも AfterArpComma。
-    /// AfterArpComma applies even without trailing space.
+    /// `:` の後に空白や書きかけの数値があっても AfterArpColon。
+    /// AfterArpColon applies with trailing space or a partly typed number.
     #[test]
-    fn ctx_after_arp_comma_no_space() {
-        let src = "clip arp_clip [bars 1] {\n  bass cm arp(random,";
-        assert_eq!(
-            determine_completion_context(src, src.len()),
-            CompletionContext::AfterArpComma
-        );
+    fn ctx_after_arp_colon_with_space_or_digits() {
+        for tail in ["arp(random: ", "arp(random:1", "arp( up : 16"] {
+            let src = format!("clip arp_clip [bars 1] {{\n  bass cm {tail}");
+            assert_eq!(
+                determine_completion_context(&src, src.len()),
+                CompletionContext::AfterArpColon,
+                "{tail}"
+            );
+        }
     }
 
     /// §8.6: SceneBody 文脈の補完候補に `mute` キーワードが含まれる
@@ -1764,18 +1766,15 @@ mod tests {
         assert_eq!(labels.len(), 4);
     }
 
-    /// AfterArpComma の補完候補は主要音価 (4, 8, 16, 32)。
-    /// AfterArpComma returns the major note resolutions.
+    /// AfterArpColon の補完候補は主要音価 (4, 8, 16, 32, 64)。
+    /// AfterArpColon returns the common step lengths.
     #[test]
-    fn build_completion_items_for_after_arp_comma_returns_resolutions() {
-        let ctx = CompletionContext::AfterArpComma;
+    fn build_completion_items_for_after_arp_colon_returns_steps() {
+        let ctx = CompletionContext::AfterArpColon;
         let registry = Registry::new();
         let items = build_completion_items(&ctx, &registry);
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
-        assert!(labels.contains(&"4"));
-        assert!(labels.contains(&"8"));
-        assert!(labels.contains(&"16"));
-        assert!(labels.contains(&"32"));
+        assert_eq!(labels, ["4", "8", "16", "32", "64"]);
     }
 
     /// 行頭 (PitchedClipLineStart) の候補は **registry に登録された

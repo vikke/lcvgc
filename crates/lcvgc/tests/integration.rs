@@ -894,3 +894,39 @@ clip beat_layered [bars 1] {
         panic!("expected drum clip");
     }
 }
+
+/// アルペジオは和音の長さが埋まるまで繰り返し、続く音符は和音の後から始まる。
+/// An arpeggio loops until the chord's duration is filled, then the next note starts.
+#[test]
+fn e2e_arpeggio_fills_chord_duration() {
+    let mut ev = Evaluator::new(120.0);
+    ev.eval_source(
+        "device d {\n  port p\n}\ninstrument keys {\n  device d\n  channel 1\n}\n\
+         clip a {\n  keys [c:4 e g]:4 arp(up:32) c:5:4\n}\n",
+    )
+    .unwrap();
+    let clip = ev.registry().get_clip("a").unwrap();
+    let compiled = compile_clip(clip, &ev.clock_snapshot(), ev.registry()).unwrap();
+    let notes: Vec<(u64, u8)> = compiled
+        .events
+        .iter()
+        .filter_map(|e| match e.message {
+            MidiMessage::NoteOn { note, .. } => Some((e.tick, note)),
+            _ => None,
+        })
+        .collect();
+    let expected = [60, 64, 67, 60, 64, 67, 60, 64, 72];
+    let expected: Vec<(u64, u8)> = (0..).step_by(60).zip(expected).collect();
+    assert_eq!(notes, expected);
+}
+
+/// 旧記法のアルペジオは評価時にエラーになる。
+/// The old arpeggio syntax fails on evaluation.
+#[test]
+fn e2e_old_arpeggio_syntax_is_rejected() {
+    let mut ev = Evaluator::new(120.0);
+    for elements in ["cm7:4:1 arp(up, 16)", "(cm7:4:1 arp(up))*2"] {
+        let source = format!("clip a {{\n  keys {elements}\n}}\n");
+        assert!(ev.eval_source(&source).is_err(), "{elements}");
+    }
+}
