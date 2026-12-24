@@ -12,21 +12,27 @@ name: CI
 #                  (= tag 名 + ファイル名) を見るため、Release ID
 #                  変動の影響を受けない。
 #                  更新するのは main の先頭の commit のときだけ。並行して
-#                  動いた古い CI や、作業ブランチの CI では更新しない。
+#                  動いた古い CI では更新しない。
 #              (b) ビルドごとに `nightly-<short_sha>` Release を別途発行
-#                  （こちらは全ブランチが対象）。同 artifact を再利用するためコンパイル
-#                  時間は増えない (アップロード時間のみ追加)。
+#                  （main の先頭でなくても発行する）。同 artifact を再利用するため
+#                  コンパイル時間は増えない (アップロード時間のみ追加)。
 #              (c) `nightly-*` Release は直近 `${NIGHTLY_KEEP}` 件
 #                  残して、それ以外は tag ごと削除して掃除する。
 #
 # Single workflow combining CI and Release. After tests pass, the release
 # job recreates the `latest` release when the pushed commit is the current
 # head of main (so its "released at" timestamp tracks the build time) and
-# additionally publishes a `nightly-<short_sha>` release per build on any
-# branch, pruning all but the most recent `${NIGHTLY_KEEP}` nightly releases.
+# additionally publishes a `nightly-<short_sha>` release per push to main,
+# pruning all but the most recent `${NIGHTLY_KEEP}` nightly releases.
 
+# push は main だけを対象にする。作業ブランチは pull_request で検証するので、
+# 絞らないと PR のあるブランチへの push で同じ CI が 2 回走る。
+#
+# Only pushes to main are built. Work branches are checked through pull_request;
+# without the filter, pushing to a branch with an open PR would run CI twice.
 on:
   push:
+    branches: [main]
   pull_request:
     branches: [main]
 
