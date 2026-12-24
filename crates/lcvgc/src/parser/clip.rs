@@ -985,7 +985,7 @@ pub const DOCS: &[SyntaxDoc] = &[
             "| aligns the next note to a beat boundary",
             "Short of a beat it pads with rests; past it, it trims back",
         ],
-        example: "clip beat_snap_demo [bars 1] {\n\tbass c:3:8 | d:3:4 | c:3:8 c c c c c | g:3:4\n}",
+        example: "clip beat_snap_demo [bars 2] {\n\tbass c:3:8 | d:3:4 | c:3:8 c c c c | g:3:4\n}",
         render: ExampleRender::Live,
         list: None,
     },

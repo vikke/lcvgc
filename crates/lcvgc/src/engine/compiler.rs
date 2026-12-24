@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use crate::ast::clip::{ClipBody, ClipDef, PitchedClipBody, PitchedElement, PitchedLine};
 use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
 use crate::ast::clip_articulation::Articulation;
@@ -10,6 +8,7 @@ use crate::domain::channel::MidiChannel;
 use crate::engine::arpeggio::{arpeggio_cycle, distinct_notes, plan_steps, StepSpan};
 use crate::engine::clock::Clock;
 use crate::engine::error::EngineError;
+use crate::engine::event_cut::{plan_cut, CutAction, CutRule, EventKind};
 use crate::engine::random_choice::{
     link_groups, remap_event_indices, Predecessor, RandomChoiceCandidate, RandomChoiceGroup,
 };
@@ -178,81 +177,47 @@ pub fn compile_clip(
         let bar_ticks = clock.ticks_per_bar();
         let max_ticks = bar_ticks * bars as u64;
 
-        // clip 内に Note On が存在する (channel, note, device) を集める。
-        // この集合に属する Note Off で tick >= max_ticks のものはクランプ対象、
-        // それ以外の超過イベントは切り捨て対象とする。
+        // clip 末尾で切る。clip 内で始まった音の Note Off は max_ticks - 1 に置く。
+        // player は total_ticks ちょうどのイベントを再生しないので、境界ちょうどの
+        // Note Off も動かす。
         //
-        // Collect (channel, note, device) tuples whose NoteOn falls inside the
-        // clip. A NoteOff for such a tuple that would land at/after max_ticks
-        // gets clamped to max_ticks - 1, ensuring every sounded note is
-        // closed and external MIDI gear never hangs.
-        let inside_note_ons: HashSet<(MidiChannel, u8, String)> = events
-            .iter()
-            .filter_map(|e| {
-                if e.tick >= max_ticks {
-                    return None;
-                }
-                if let MidiMessage::NoteOn { channel, note, .. } = e.message {
-                    Some((channel, note, e.device.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        // Cut at the end of the clip. NoteOffs of notes that started inside it go
+        // to max_ticks - 1, including those exactly on the boundary, because the
+        // player never plays events at total_ticks.
+        let cut = cut_events(
+            &mut events,
+            0,
+            CutRule {
+                limit: max_ticks,
+                gap: 1,
+                keep_at_limit: false,
+            },
+        );
 
-        let clamp_target_tick = max_ticks.saturating_sub(1);
-        let mut clamp_count = 0usize;
-        let mut drop_count = 0usize;
-        // 切り捨て対象判定: 該当イベントを削除する場合は true、保持 (クランプ含む) なら false。
-        // Returns true when the event should be dropped; clamping is treated
-        // as keeping the event (with its tick rewritten in place below).
-        let kept_indices: Vec<bool> = events
-            .iter_mut()
-            .map(|e| {
-                if e.tick < max_ticks {
-                    return true;
-                }
-                // overflow: NoteOff で対応する NoteOn が clip 内ならクランプして残す
-                if let MidiMessage::NoteOff { channel, note, .. } = e.message {
-                    let key = (channel, note, e.device.clone());
-                    if inside_note_ons.contains(&key) {
-                        e.tick = clamp_target_tick;
-                        clamp_count += 1;
-                        return true;
-                    }
-                }
-                drop_count += 1;
-                false
-            })
-            .collect();
-
-        if clamp_count > 0 {
+        if cut.moved > 0 {
             warnings.push(format!(
                 "clip '{}': bars={} を超過する Note Off が {}個あり、clip 末尾へクランプしました",
-                clip.name, bars, clamp_count
+                clip.name, bars, cut.moved
             ));
         }
-        if drop_count > 0 {
+        if cut.dropped > 0 {
             warnings.push(format!(
                 "clip '{}': bars={} を超過するイベントが {}個あり、切り捨てられました",
-                clip.name, bars, drop_count
+                clip.name, bars, cut.dropped
             ));
         }
 
-        // 削除対象を反映しつつ、drum_mask_groups / random_choice_groups の
-        // index を整理する。
-        // Drop deletion targets and prune matching index sets so remaining
-        // indices stay consistent.
-        let old_to_new = retain_events(&mut events, |i, _| kept_indices[i]);
+        // 削除に合わせて、drum_mask_groups / random_choice_groups の index を整理する。
+        // Update the index sets to match the removed events.
         for group in drum_mask_groups.iter_mut() {
             group.event_indices = group
                 .event_indices
                 .iter()
-                .filter_map(|i| old_to_new.get(*i).copied().flatten())
+                .filter_map(|i| cut.old_to_new.get(*i).copied().flatten())
                 .collect();
         }
         drum_mask_groups.retain(|g| !g.event_indices.is_empty());
-        remap_event_indices(&mut random_choice_groups, |i| old_to_new[i]);
+        remap_event_indices(&mut random_choice_groups, |i| cut.old_to_new[i]);
         max_ticks
     } else {
         // bars 未指定: 各ラインの論理終了 tick（音価ベース）の最大値を採用する。
@@ -328,6 +293,66 @@ fn retain_events(
         keeps
     });
     old_to_new
+}
+
+/// `cut_events` の結果。
+/// Result of `cut_events`.
+struct CutOutcome {
+    /// 元の index から新しい index への対応表。削除したイベントは `None`
+    /// A table from original to new indices, with `None` for removed events
+    old_to_new: Vec<Option<usize>>,
+    /// 境界の手前へ移した NoteOff の数
+    /// Number of NoteOffs moved before the boundary
+    moved: usize,
+    /// 削除したイベントの数
+    /// Number of removed events
+    dropped: usize,
+}
+
+/// `plan_cut` の規則でイベント列を切る。同じ音かどうかは、チャンネル・ノート番号・
+/// デバイスの組で決める。
+///
+/// Cut the event list according to `plan_cut`. Notes are identified by channel,
+/// note number, and device.
+///
+/// # Arguments
+/// * `events` - 対象のイベント列 / Events to cut in place
+/// * `first_event` - 対象とする最初の index / Index of the first event to consider
+/// * `rule` - 切り詰めの規則 / How to cut
+fn cut_events(events: &mut Vec<MidiEvent>, first_event: usize, rule: CutRule) -> CutOutcome {
+    let actions = plan_cut(
+        events.iter().map(|e| (e.tick, event_kind(e))),
+        first_event,
+        rule,
+    );
+    let mut moved = 0;
+    for (event, action) in events.iter_mut().zip(&actions) {
+        if let CutAction::MoveTo(tick) = *action {
+            event.tick = tick;
+            moved += 1;
+        }
+    }
+    let before = events.len();
+    let old_to_new = retain_events(events, |i, _| actions[i] != CutAction::Drop);
+    CutOutcome {
+        old_to_new,
+        moved,
+        dropped: before - events.len(),
+    }
+}
+
+/// 切り詰めの判定に使うイベントの種別を返す。
+/// Return the kind of an event as used to decide how to cut.
+fn event_kind(event: &MidiEvent) -> EventKind<(MidiChannel, u8, &str)> {
+    match event.message {
+        MidiMessage::NoteOn { channel, note, .. } => {
+            EventKind::NoteOn((channel, note, &event.device))
+        }
+        MidiMessage::NoteOff { channel, note, .. } => {
+            EventKind::NoteOff((channel, note, &event.device))
+        }
+        _ => EventKind::Other,
+    }
 }
 
 /// ソート優先度: NoteOn(0) < CC(1) < NoteOff(2)
@@ -718,12 +743,13 @@ fn compile_elements(
                 // `|` 拍境界スナップ。
                 //   - ticks_since_pipe <= ticks_per_beat: 不足 → 次拍境界 (= anchor + tpb) まで進める
                 //   - ticks_since_pipe > ticks_per_beat: 超過 → 直前拍境界 (= anchor + floor(ts/tpb)*tpb) に戻し、
-                //     anchor 以降に追加された events のうちオンセットが境界以降のものを削除する。
+                //     anchor 以降に追加された音のうち、境界以降に始まるものを NoteOff ごと削除し、
+                //     境界をまたぐものは NoteOff を境界の手前へ移す。
                 //
                 // Snap to a beat boundary. Pad short segments by advancing
-                // `current_tick`, truncate overruns by rewinding `current_tick`
-                // and dropping events from this segment whose onset moved past
-                // the boundary.
+                // `current_tick`, truncate overruns by rewinding `current_tick`,
+                // dropping notes of this segment that start at or past the
+                // boundary, and moving the NoteOff of notes that cross it.
                 let tpb = clock.ticks_per_beat();
                 let ticks_since_pipe = current_tick.saturating_sub(pipe_anchor_tick);
                 if ticks_since_pipe <= tpb {
@@ -732,22 +758,20 @@ fn compile_elements(
                     *current_tick = pipe_anchor_tick + tpb;
                 } else {
                     // 超過ケース。
-                    // Overrun: rewind to previous beat boundary and drop events.
+                    // Overrun: rewind to previous beat boundary and cut the events.
                     let beats = ticks_since_pipe / tpb;
                     let target_tick = pipe_anchor_tick + beats * tpb;
                     // このセグメントで追加された events (index >= pipe_anchor_event_count)
-                    // のうち、 tick >= target_tick の物を削除する。
-                    // それより前 (= 別セグメント) の events や、まだ境界内に収まる
-                    // events は触らない。
+                    // だけを切る。それより前 (= 別セグメント) の events には触らない。
                     //
-                    // Remove events added in this segment whose tick falls
-                    // at or past the truncation target. Earlier-segment events
-                    // and events still within the previous beat boundary stay.
+                    // Cut only the events added in this segment. Events of
+                    // earlier segments stay untouched.
                     truncate_segment(
                         events,
                         random_choice_groups,
                         pipe_anchor_event_count,
                         target_tick,
+                        min_gate_off_ticks(clock),
                     );
                     *current_tick = target_tick;
                 }
@@ -762,22 +786,31 @@ fn compile_elements(
     Ok(())
 }
 
-/// `|` の切り詰め。`first_event` 以降のイベントのうち、`target_tick` 以降のものを
-/// 削除し、random の抽選グループの index と終わりを合わせる。
+/// `|` の切り詰め。`first_event` 以降の音のうち、`target_tick` 以降に始まるものを
+/// 削除し、またぐものは NoteOff を `gate_off_ticks` だけ手前に移す。random の抽選
+/// グループの index と終わりも合わせる。
 ///
-/// Truncate a segment for `|`: remove events from `first_event` on that fall at or
-/// past `target_tick`, and keep the random-choice groups consistent.
+/// `target_tick` ちょうどで終わる音は切られていないので、レガートを保つために
+/// 動かさない。
+///
+/// Truncate a segment for `|`: from `first_event` on, remove notes starting at or
+/// past `target_tick` and move the NoteOff of notes crossing it to `gate_off_ticks`
+/// before it. The random-choice groups are kept consistent. A note ending exactly
+/// on `target_tick` is not cut, so it stays put to preserve legato.
 ///
 /// # Arguments
 /// * `events` - イベント列 / Events
 /// * `random_choice_groups` - `events` を参照するグループ / Groups referring to `events`
 /// * `first_event` - セグメントの最初のイベントの index / Index of the segment's first event
 /// * `target_tick` - 切り詰め先の拍境界 / Beat boundary to truncate to
+/// * `gate_off_ticks` - 切った音と境界の間に空ける長さ
+///   / Silence left between a cut note and the boundary
 fn truncate_segment(
     events: &mut Vec<MidiEvent>,
     random_choice_groups: &mut Vec<RandomChoiceGroup>,
     first_event: usize,
     target_tick: u64,
+    gate_off_ticks: u64,
 ) {
     for group in random_choice_groups.iter_mut() {
         let in_segment = group
@@ -789,8 +822,16 @@ fn truncate_segment(
             group.end_tick = group.end_tick.min(target_tick);
         }
     }
-    let old_to_new = retain_events(events, |i, e| i < first_event || e.tick < target_tick);
-    remap_event_indices(random_choice_groups, |i| old_to_new[i]);
+    let cut = cut_events(
+        events,
+        first_event,
+        CutRule {
+            limit: target_tick,
+            gap: gate_off_ticks,
+            keep_at_limit: true,
+        },
+    );
+    remap_event_indices(random_choice_groups, |i| cut.old_to_new[i]);
 }
 
 /// アルペジオを、和音の長さが埋まるまで `events` に書き出す。
@@ -922,8 +963,19 @@ fn resolve_drum_velocity(hit: &HitSymbol, kit_inst: &crate::ast::kit::KitInstrum
     }
 }
 
-/// 最小Gate Off 5ms保証付きでgate_ticksを計算する（§7.7）
-/// Calculate gate_ticks with minimum 5ms Gate Off guarantee (§7.7)
+/// 最小 Gate Off 期間（5ms）を tick 数で返す（§7.8）。端数は切り上げる。
+/// Return the minimum Gate Off period (5 ms) in ticks, rounded up (§7.8).
+fn min_gate_off_ticks(clock: &Clock) -> u64 {
+    let tick_us = clock.tick_duration_us();
+    if tick_us > 0 {
+        5000_u64.div_ceil(tick_us)
+    } else {
+        0
+    }
+}
+
+/// 最小Gate Off 5ms保証付きでgate_ticksを計算する（§7.8）
+/// Calculate gate_ticks with minimum 5ms Gate Off guarantee (§7.8)
 ///
 /// gate_percent=100 の場合はレガート（off=0）でそのまま返す。
 /// それ以外の場合、off期間が5ms未満ならgate_ticksをクランプする。
@@ -932,14 +984,7 @@ fn apply_min_gate_off(note_ticks: u64, gate_percent: u8, clock: &Clock) -> u64 {
         return note_ticks;
     }
     let gate_ticks = note_ticks * gate_percent as u64 / 100;
-    let tick_us = clock.tick_duration_us();
-    // 5ms = 5000us → 最小off ticks（切り上げ）
-    let min_off_ticks = if tick_us > 0 {
-        5000_u64.div_ceil(tick_us)
-    } else {
-        0
-    };
-    let max_gate = note_ticks.saturating_sub(min_off_ticks);
+    let max_gate = note_ticks.saturating_sub(min_gate_off_ticks(clock));
     gate_ticks.min(max_gate)
 }
 
@@ -3337,7 +3382,232 @@ mod tests {
         ));
     }
 
+    // --- 切り詰めで NoteOn / NoteOff が対のまま残ることのテスト ---
+
+    /// どの音も NoteOn と NoteOff が 1 対 1 で、NoteOff が先に来ないことを確かめる。
+    /// Assert that NoteOns and NoteOffs pair up one to one, NoteOff never first.
+    fn assert_every_note_on_has_note_off(clip: &CompiledClip) {
+        let mut sounding = std::collections::HashMap::new();
+        for event in &clip.events {
+            match event.message {
+                MidiMessage::NoteOn { channel, note, .. } => {
+                    *sounding.entry((channel, note, &event.device)).or_insert(0) += 1;
+                }
+                MidiMessage::NoteOff { channel, note, .. } => {
+                    let count = sounding.entry((channel, note, &event.device)).or_insert(0);
+                    assert!(*count > 0, "余分な NoteOff: {event:?} in {:?}", clip.events);
+                    *count -= 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            sounding.values().all(|&count| count == 0),
+            "NoteOff の無い NoteOn: {:?}",
+            clip.events
+        );
+    }
+
+    /// 対が揃い、NoteOff が期待した tick にあることを確かめる。
+    /// Assert that notes pair up and NoteOffs fall on the expected ticks.
+    fn assert_note_offs(elements: &str, expected: &[u64]) {
+        let clip = compile_bass(elements);
+        assert_every_note_on_has_note_off(&clip);
+        assert_eq!(note_off_ticks(&clip), expected, "{elements}");
+    }
+
+    /// `|` で切られた単音の NoteOff は、境界の 5ms（120BPM で 5 tick）手前に残る。
+    /// A note cut by `|` keeps its NoteOff 5 ms (5 ticks at 120 BPM) before the beat.
+    #[test]
+    fn pipe_snap_keeps_note_off_of_cut_note() {
+        assert_note_offs("c:3:4. | r:4", &[475]);
+    }
+
+    /// `|` で切られた和音は、全ての構成音の NoteOff が残る。
+    /// A chord cut by `|` keeps the NoteOff of every tone.
+    #[test]
+    fn pipe_snap_keeps_note_offs_of_cut_chord() {
+        assert_note_offs("[c:3 e g]:4. | r:4", &[475, 475, 475]);
+        assert_note_offs("cM:3:4. | r:4", &[475, 475, 475]);
+    }
+
+    /// アルペジオは、境界をまたぐ音だけ NoteOff が動き、境界以降の音は対で消える。
+    /// In an arpeggio only the crossing step moves; later steps vanish as pairs.
+    #[test]
+    fn pipe_snap_keeps_note_off_of_cut_arpeggio_step() {
+        assert_note_offs("c:3:8 cM:3:4 arp(up:8.) | r:4", &[192, 475]);
+    }
+
+    /// random アルペジオの候補は、切られても NoteOn と NoteOff の 2 件を指す。
+    /// Candidates of a cut random arpeggio still point at both NoteOn and NoteOff.
+    #[test]
+    fn pipe_snap_keeps_random_candidates_paired() {
+        let clip = compile_bass("c:3:8 cM:3:4 arp(random:8.) | r:4");
+        assert_every_note_on_has_note_off(&clip);
+        assert_groups_point_at_their_notes(&clip);
+        assert_eq!(clip.random_choice_groups.len(), 1);
+        let candidates = &clip.random_choice_groups[0].candidates;
+        assert_eq!(candidates.len(), 3);
+        assert!(candidates.iter().all(|c| c.event_indices.len() == 2));
+    }
+
+    /// 切った直後に同じ音を鳴らしても、古い NoteOff は新しい NoteOn より前に来る。
+    /// Retriggering the same note, the old NoteOff precedes the new NoteOn.
+    #[test]
+    fn pipe_snap_note_off_precedes_retrigger() {
+        assert_note_offs("c:3:4. | c:3:4", &[475, 864]);
+    }
+
+    /// 境界ちょうどに始まる音は対で消え、余分な NoteOff が残らない。
+    /// A note starting on the boundary vanishes as a pair, leaving no extra NoteOff.
+    #[test]
+    fn pipe_snap_drops_note_on_boundary_as_a_pair() {
+        assert_note_offs("c:3:8 c c c c | c", &[192, 432, 672, 912, 1152]);
+    }
+
+    /// 複数の `|` と繰り返しの内外のどちらでも NoteOff が残る。
+    /// NoteOffs survive with several `|`, inside and after a repetition.
+    #[test]
+    fn pipe_snap_keeps_note_offs_across_segments_and_repetitions() {
+        assert_note_offs("c:3:4. | d:3:4. | r:4", &[475, 955]);
+        assert_note_offs("(c:3:4. |)*2 r:4", &[475, 955]);
+        assert_note_offs("(c:3:4.)*3 | r:4", &[576, 1296, 1915]);
+    }
+
+    /// gate 100% でも、境界ちょうどで終わる音は切られていないので動かない。
+    /// A gate-100% note ending exactly on the boundary is not cut, so it stays.
+    #[test]
+    fn pipe_snap_keeps_legato_note_ending_on_boundary() {
+        assert_note_offs("c:3:2g100 | r:4", &[960]);
+        assert_note_offs("c:3:4g100 d:3:8 | r:4", &[480]);
+    }
+
+    /// NoteOff が境界より前にある音は、音価がまたいでいても変わらない。
+    /// A NoteOff before the boundary is unchanged even if the note value crosses it.
+    #[test]
+    fn pipe_snap_leaves_early_note_off_alone() {
+        assert_note_offs("c:3:4.g30 | r:4", &[216]);
+    }
+
+    /// 境界まで 5ms 未満で始まる音は、NoteOff が NoteOn と同じ tick になる。
+    /// A note starting under 5 ms before the boundary ends on its own NoteOn tick.
+    #[test]
+    fn pipe_snap_note_off_never_precedes_its_note_on() {
+        // r:500 は 3 tick なので、c は tick 477 から始まる。
+        // r:500 lasts 3 ticks, so c starts at tick 477.
+        assert_note_offs("(r:500)*159 c:3:4 | r:4", &[477]);
+    }
+
+    /// 切った音にもオクターブシフトが NoteOn / NoteOff の両方に効く。
+    /// The octave shift applies to both ends of a cut note.
+    #[test]
+    fn pipe_snap_cut_note_follows_octave_shift() {
+        let clip = try_compile_dsl("clip t [>>] {\n bass c:3:4. | r:4\n}").unwrap();
+        assert_every_note_on_has_note_off(&clip);
+        assert_eq!(note_ons(&clip), [(0, 60)]);
+        assert_eq!(note_off_ticks(&clip), [475]);
+    }
+
+    /// `bars` の外で始まる同じ音は対で消え、NoteOff だけが末尾に残らない。
+    /// A repeated note starting past `bars` vanishes as a pair, with no stray NoteOff.
+    #[test]
+    fn bars_overflow_leaves_no_extra_note_off() {
+        let clip = try_compile_dsl("clip t [bars 1] {\n bass c:3:1 c:3:1\n}").unwrap();
+        assert_every_note_on_has_note_off(&clip);
+        assert_eq!(note_off_ticks(&clip), [1536]);
+        assert_eq!(
+            clip.warnings,
+            ["clip 't': bars=1 を超過するイベントが 2個あり、切り捨てられました"]
+        );
+    }
+
+    /// クランプと切り捨てが両方あるとき、warning はそれぞれの件数を示す。
+    /// With both clamped and dropped events, each warning reports its own count.
+    #[test]
+    fn bars_overflow_counts_clamped_and_dropped() {
+        let clip = try_compile_dsl("clip t [bars 1] {\n bass c:3:2 c:3:1 c:3:1\n}").unwrap();
+        assert_every_note_on_has_note_off(&clip);
+        assert_eq!(note_off_ticks(&clip), [768, 1919]);
+        assert_eq!(
+            clip.warnings,
+            [
+                "clip 't': bars=1 を超過する Note Off が 1個あり、clip 末尾へクランプしました",
+                "clip 't': bars=1 を超過するイベントが 2個あり、切り捨てられました",
+            ]
+        );
+    }
+
+    /// `bars` の外にある random の抽選グループは、NoteOff だけを指して残らない。
+    /// Random groups past `bars` do not linger pointing at NoteOffs alone.
+    #[test]
+    fn bars_overflow_drops_random_groups_past_the_end() {
+        let clip =
+            try_compile_dsl("clip t [bars 1] {\n bass cM:3:1 cM:3:2 arp(random:4)\n}").unwrap();
+        assert_every_note_on_has_note_off(&clip);
+        assert!(clip.random_choice_groups.is_empty());
+        assert_eq!(note_off_ticks(&clip), [1536, 1536, 1536]);
+    }
+
+    /// ドラムでも、`bars` の外のヒットは対で消え、確率グループも残らない。
+    /// Drum hits past `bars` vanish as pairs, along with their probability groups.
+    #[test]
+    fn bars_overflow_drops_drum_hits_as_pairs() {
+        let mut registry = Registry::default();
+        registry.register_block(crate::ast::Block::Kit(KitDef {
+            name: "mykit".to_string(),
+            device: "dev".to_string(),
+            instruments: vec![KitInstrument {
+                name: "kick".to_string(),
+                channel: MidiChannel::from_one_based(10).unwrap(),
+                note: KitInstrumentNote {
+                    name: NoteName::C,
+                    octave: 2,
+                },
+                gate_normal: Some(100),
+                gate_staccato: None,
+                velocity_normal: None,
+                velocity_accent: None,
+                velocity_ghost: None,
+                unresolved: Default::default(),
+            }],
+        }));
+        let source = format!(
+            "clip t [bars 1] {{\n use mykit\n resolution 16\n kick {}\n {}\n}}",
+            "x".repeat(18),
+            "5".repeat(18)
+        );
+        let (_, clip) = crate::parser::clip::parse_clip(&source).unwrap();
+        let clip = compile_clip(&clip, &Clock::new(120.0), &registry).unwrap();
+        assert_every_note_on_has_note_off(&clip);
+        assert_eq!(note_ons(&clip).len(), 16);
+        assert_eq!(note_off_ticks(&clip).last(), Some(&1919));
+        assert_eq!(clip.drum_mask_groups.len(), 16);
+        assert!(clip
+            .drum_mask_groups
+            .iter()
+            .all(|g| g.event_indices.len() == 2));
+    }
+
+    /// `[bars 0]` は桁あふれせず、イベントが 1 つも残らない。
+    /// `[bars 0]` does not underflow and leaves no events.
+    #[test]
+    fn bars_zero_drops_everything() {
+        let clip = try_compile_dsl("clip t [bars 0] {\n bass c:3:4 c\n}").unwrap();
+        assert!(clip.events.is_empty());
+        assert_eq!(clip.total_ticks, 0);
+    }
+
     // --- 最小Gate Off 5ms テスト ---
+
+    /// 5ms の tick 数はテンポに応じて変わり、端数は切り上がる。
+    /// The tick count of 5 ms follows the tempo and is rounded up.
+    #[test]
+    fn min_gate_off_ticks_follows_tempo() {
+        // 1 tick は 120BPM で 1041us、240BPM で 520us
+        // One tick is 1041 us at 120 BPM and 520 us at 240 BPM
+        assert_eq!(min_gate_off_ticks(&Clock::new(120.0)), 5);
+        assert_eq!(min_gate_off_ticks(&Clock::new(240.0)), 10);
+    }
 
     /// apply_min_gate_off の単体テスト: gate100%はレガート（off=0）
     /// Unit test: gate 100% returns legato (off=0)

@@ -5,6 +5,7 @@ pub mod config;
 pub mod device_event;
 pub mod error;
 pub mod evaluator;
+pub mod event_cut;
 pub mod midi_sink;
 pub mod playback;
 pub mod player;
