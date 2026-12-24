@@ -1,6 +1,6 @@
 [package]
 name = "lcvgc"
-version = "1.3.1"
+version = "1.3.2"
 edition = "2021"
 # cargo-binstall の `pkg-url` テンプレートで `{ repo }` を展開するため必須。
 # 未指定だと "missing key `repo`" で binstall が source build に fallback する。

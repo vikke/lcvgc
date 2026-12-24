@@ -9,7 +9,7 @@ use nom::{
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
 use crate::ast::playback::*;
 use crate::ast::TopLevelKeyword;
-use crate::parser::common::{identifier, keyword, keyword_prefix, parse_u32};
+use crate::parser::common::{identifier, keyword, parse_u32};
 
 /// リピート指定の中身をパースする: `repeat N` または `loop`
 /// Parse the contents of a repeat spec: `repeat N` or `loop`
@@ -39,11 +39,11 @@ pub fn parse_play(input: &str) -> IResult<&str, PlayCommand> {
     let (input, _) = tag(TopLevelKeyword::Play.keyword())(input)?;
     let (input, _) = space1(input)?;
 
-    // 先に `session NAME` を試す。語全体ではなく前方一致で見るので、
-    // `play session_a` は scene 名にならず、`session` の直後で失敗する
-    // Try `session NAME` first. This is a prefix match rather than a whole-word
-    // match, so `play session_a` is not a scene name; it fails after `session`
-    let (input, target) = match keyword_prefix::<PlayTargetKeyword>(input) {
+    // 語全体が `session` のときだけ session の指定とみなし、後に続く名前を必須とする。
+    // `session_a` のように `session` で始まるだけの語は scene 名になる
+    // Only the whole word `session` selects a session, and a name must follow.
+    // A word that merely starts with `session`, such as `session_a`, is a scene name
+    let (input, target) = match keyword::<PlayTargetKeyword>(input) {
         Ok((rest, PlayTargetKeyword::Session)) => {
             let (rest, name) = preceded(space1, identifier)(rest)?;
             (rest, PlayTarget::Session(name.to_string()))
@@ -310,6 +310,31 @@ mod tests {
         assert_eq!(rest, "");
         assert_eq!(cmd.target, PlayTarget::Session("main".into()));
         assert_eq!(cmd.repeat, RepeatSpec::Count(3));
+    }
+
+    /// `session` で始まるだけの名前は scene 名として読む（#119）
+    /// A name merely starting with `session` is read as a scene name (#119)
+    #[test]
+    fn play_scene_named_with_session_prefix() {
+        for (input, name, repeat) in [
+            ("play session_a", "session_a", RepeatSpec::Once),
+            ("play sessions", "sessions", RepeatSpec::Once),
+            ("play session_a [loop]", "session_a", RepeatSpec::Loop),
+        ] {
+            let (rest, cmd) = parse_play(input).unwrap();
+            assert_eq!(rest, "", "{input}");
+            assert_eq!(cmd.target, PlayTarget::Scene(name.into()), "{input}");
+            assert_eq!(cmd.repeat, repeat, "{input}");
+        }
+    }
+
+    /// `play session` の後の名前は省略できない
+    /// The name after `play session` cannot be omitted
+    #[test]
+    fn play_session_requires_name() {
+        for input in ["play session", "play session ", "play session [loop]"] {
+            assert!(parse_play(input).is_err(), "{input}");
+        }
     }
 
     // --- stop tests ---
