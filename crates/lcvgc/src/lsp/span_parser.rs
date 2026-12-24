@@ -613,4 +613,16 @@ mod tests {
             _ => panic!("expected clip"),
         }
     }
+
+    /// 旧記法のアルペジオは、繰り返しの中でも `arp(` の位置で診断される。
+    /// The old arpeggio syntax is reported at `arp(`, in repetitions too.
+    #[test]
+    fn old_arpeggio_syntax_is_reported_at_arp() {
+        for elements in ["cm7:4:4 arp(up, 16)", "(cm7:4:4 arp(up, 16))*2"] {
+            let outcome = span_parse_source(&format!("clip a {{\n  bass {elements}\n}}"));
+            assert_eq!(outcome.errors.len(), 1, "{elements}");
+            let message = &outcome.errors[0].message;
+            assert!(message.contains("'arp(up, 16)"), "{message}");
+        }
+    }
 }

@@ -1113,50 +1113,70 @@ clip chords_mixed [bars 2] {
 
 ### 7.14 Arpeggio
 
-Append `arp(direction)` or `arp(direction, note_resolution)` after a chord. The second argument is optional. **The chord can be either a ChordBracket (`[c eb g]`) or a chord name (`cm`, `cm7`, etc.)**; for chord names the chord tones are expanded and arpeggiated.
+Append `arp(direction:step)` to a chord to play its tones one at a time. **The chord can be either a bracket chord (`[c eb g]`) or a chord name (`cm`, `cm7`, etc.)**.
+
+```
+keys cm7:4:4 arp(up:32)
+//         ^ Total length (quarter note)
+//                  ^^ Length of each note (32nd note)
+```
 
 ```
 clip arp_a [bars 1] {
-  keys [c:4 eb:4 g:4 bb:4]:1 arp(up, 16)      // Ascending, 16th note intervals
+  keys [c:4 eb g bb]:1 arp(up:16)       // Fill one bar with ascending 16th notes
 }
 
 clip arp_b [bars 1] {
-  keys [c:4 eb:4 g:4 bb:4]:1 arp(down, 16)    // Descending
+  keys cm7:4:2 arp(down:16)             // Two beats each
+  keys fm7 arp(updown:16)               // Inherits o4 and :2
 }
 
 clip arp_c [bars 1] {
-  keys [c:4 eb:4 g:4 bb:4]:1 arp(random, 8)   // Random, 8th note intervals
+  keys [c:4 e g]:1 arp(random:8)        // Each note is drawn at random
 }
 
-clip arp_d [bars 2] {
-  keys cm7:4:1 arp(updown, 16)                // Up then down
-}
-
-clip arp_e [bars 1] {
-  keys [c:4 eb:4 g:4]:8 arp(up)               // Resolution omitted → falls back to the chord's :8 as per-note length
-}
-
-clip arp_f [bars 1] {
-  keys cm arp(random, 4)                      // Chord name `cm` → tones [c eb g] arpeggiated randomly at quarter-note intervals
+clip arp_d [bars 1] {
+  keys cm7:4:4. arp(up:16) g7:4:8 r:2   // Total length is a dotted quarter note
+  ---
+  keys [c:3 g]:1 arp(up:8.)             // Each note is a dotted 8th note
 }
 ```
 
-- Direction: `up`, `down`, `updown`, `random`
-- Note resolution: `4`, `8`, `16`, etc. (per-note onset length). Optional.
+- Direction: `up` (ascending), `down` (descending), `updown` (up and back down), `random`
+- Step: `4`, `8`, `16`, `32`, `64`, etc. Write a dotted value as `16.`. It cannot be omitted
+- Whitespace is allowed inside the parentheses: `arp( up : 16 )`
 
-#### Per-note length resolution
+#### How lengths are determined
 
-| `arp` 2nd arg | Chord `[..]:D` | Per-note length |
+| | Where to write it | When omitted |
 |---|---|---|
-| Specified | Specified | **`arp`'s 2nd arg wins** (the chord's `:D` is ignored) |
-| Specified | Omitted | `arp`'s 2nd arg |
-| Omitted | Specified | The chord's `:D` |
-| Omitted | Omitted | LSP error (per-note length cannot be determined) |
+| Total length | The chord's duration (`cm7:4:4` / `[c e g]:4`) | Inherits the previous duration (7.6) |
+| Length of each note | The step of `arp` | Error |
 
-- `random` reshuffles the order on every loop iteration.
-- `updown` is a ping-pong that does not repeat the endpoints (e.g. `[c e g]` → `c, e, g, e`).
-- An arpeggio plays the chord tones **once** and then moves on to the next element. It does not keep sounding for the chord's `:D` (`arp_a` ends after 4 sixteenths = 1 beat, and the rest of the bar is silent). To fill a bar, combine it with repetition: `keys ([c:4 eb:4 g:4 bb:4] arp(up, 16))*4`
-- The length given as `arp`'s 2nd argument carries over to following notes whose duration is omitted (the same carry-over as the shorthand in 7.6).
+- The note sequence **loops** until the total length is filled. The quarter-note `[c:4 e g]:4 arp(up:32)` plays eight notes: `c e g c e g c e`.
+- The sequence is cut off at the total length, even mid-cycle. If the last note would run over, it is shortened to fit.
+- Each chord starts from the first note of its sequence.
+- Dots on the chord and on `arp` are independent.
+- Following notes inherit the chord's duration, not the step of `arp`.
+- Put `'` / `gN` / `vN` (7.8) on the chord; they apply to each note: `cm7:4:4g50v90 arp(up:16)`
+
+#### Note order by direction
+
+- `up` / `down` / `updown` order the tones by pitch. The order you write them in does not matter.
+- `updown` does not play either end twice (e.g. `[c e g]` → `c e g e c e g e …`).
+- `random` draws every note independently and draws again on each loop. **The same pitch is never played twice in a row**. The same note name in a different octave may follow.
+  - This rule also applies where one `random` arpeggio directly follows another, and where the clip loops. It does not apply when a rest or a plain note comes in between.
+  - If the chord effectively has only one pitch, that pitch keeps playing.
+
+#### Migrating from the old syntax
+
+The former `arp(up, 16)` and `arp(up)` are now syntax errors.
+
+| Old | New |
+|---|---|
+| `cm7:4:1 arp(up, 16)` | `cm7:4:1 arp(up:16)` (loops for the whole note instead of ending after one pass) |
+| `cm7:4:16 arp(up)` | `cm7:4:4 arp(up:16)` |
+| `(cm7 arp(up, 16))*4` | `cm7:4:1 arp(up:16)` |
 
 ### 7.15 Drums (Step Sequencer Notation)
 
@@ -1908,6 +1928,7 @@ The engine continues playback as-is. Restarting Neovim and reconnecting allows c
 - Gate ratios (gate_normal / gate_staccato) can be set per instrument. Per-note control is available via staccato `'` and direct gate specification `gN`
 - If the Gate Off period is less than 5ms, a minimum of 5ms is enforced (except for gate_normal: 100 legato)
 - Velocity on a pitched note defaults to 100; `vN` (N = 0–127) on a note overrides the per-note Note On velocity. The articulation/velocity suffix modifiers `'` / `gN` / `vN` are order-independent and each may appear at most once; `'` and `gN` are mutually exclusive. Dotted `.` is bound to the duration field and stays adjacent to it
+- An arpeggio is `chord:duration arp(direction:step)`. The chord's duration is the total length and the step is the length of each note; the sequence loops until the total is filled (`cm7:4:4 arp(up:32)`). `random` never plays the same pitch twice in a row
 - CC automation uses step mode (1 step = a 16th note) and time-based + interpolation mode (`@bar.beat`, `-` for linear, `-exp` for exponential curve)
 - `var name = value` defines variables; referenced without `$`. Variable lookup takes priority; if not found, treated as a literal
 - Scope is two-level: global (top-level) and block (inside `{}`). Inner scope takes priority

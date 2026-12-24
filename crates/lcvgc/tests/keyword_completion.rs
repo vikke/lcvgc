@@ -494,6 +494,17 @@ fn arpeggio_direction() {
     );
 }
 
+/// `arp(方向:` の後は 1 音の音価。
+/// Step lengths follow `arp(direction:`.
+#[test]
+fn arpeggio_step() {
+    let labels: Vec<String> = complete_with("", "clip c {\n  my_inst cm7 arp(up:‸")
+        .into_iter()
+        .map(|item| item.0)
+        .collect();
+    assert_eq!(labels, ["4", "8", "16", "32", "64"]);
+}
+
 /// clip の `[` の後はオプション。使用済みの bars / time / scale は除き、
 /// 重ねて書ける `>>` / `<<` は常に出す。
 /// Options follow `[` of a clip. Used bars / time / scale are excluded, while

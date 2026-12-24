@@ -1,14 +1,18 @@
 use std::collections::HashSet;
 
 use crate::ast::clip::{ClipBody, ClipDef, PitchedClipBody, PitchedElement, PitchedLine};
-use crate::ast::clip_arpeggio::ArpeggioDirection;
+use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
 use crate::ast::clip_articulation::Articulation;
 use crate::ast::clip_cc::{CcAutomation, Interpolation};
 use crate::ast::clip_drum::HitSymbol;
 use crate::ast::clip_note::NoteEvent;
 use crate::domain::channel::MidiChannel;
+use crate::engine::arpeggio::{arpeggio_cycle, distinct_notes, plan_steps, StepSpan};
 use crate::engine::clock::Clock;
 use crate::engine::error::EngineError;
+use crate::engine::random_choice::{
+    link_groups, remap_event_indices, Predecessor, RandomChoiceCandidate, RandomChoiceGroup,
+};
 use crate::engine::registry::Registry;
 use crate::midi::chord::chord_notes;
 use crate::midi::message::MidiMessage;
@@ -72,25 +76,6 @@ pub struct DrumProbabilityGroup {
     pub probability: u8,
 }
 
-/// `arp(random, ...)` のように「複数候補から1つだけを毎ループ抽選で選ぶ」
-/// セマンティクスを表現する group。
-///
-/// 各 `candidates` 要素は、互いに排他で発音される候補ノートの MIDI イベント
-/// index 集合（典型的には NoteOn と対応する NoteOff の 2 件）を保持する。
-/// player はループ境界毎に 1 つだけ候補を選び、それ以外の候補に属する
-/// イベントを `masked_events` に積む。
-///
-/// Group expressing "pick one candidate per loop iteration", used for
-/// `arp(random, ...)`. Each `candidates` entry is a set of `events` indices
-/// that fire together (e.g. a NoteOn/NoteOff pair). The player picks one
-/// candidate at every loop boundary and masks all other candidates' events.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RandomChoiceGroup {
-    /// 候補リスト。各候補は同時に triggered/silenced される event index 群。
-    /// Candidate sets, each holding the `events` indices to keep when chosen.
-    pub candidates: Vec<Vec<usize>>,
-}
-
 /// コンパイル済みクリップ
 /// Compiled clip containing MIDI events and metadata
 #[derive(Debug, Clone)]
@@ -106,10 +91,10 @@ pub struct CompiledClip {
     /// Probability groups produced from drum probability rows; empty means no
     /// per-loop probability gating is required.
     pub drum_mask_groups: Vec<DrumProbabilityGroup>,
-    /// `arp(random, ...)` などの「複数候補から1つを毎ループ抽選」用 group。
+    /// `arp(random:N)` などの「複数候補から1つを毎ループ抽選」用 group。
     /// 空ならば抽選不要。
     ///
-    /// Per-loop random-choice groups (e.g. produced by `arp(random, ...)`).
+    /// Per-loop random-choice groups (e.g. produced by `arp(random:N)`).
     /// Empty when no random selection is required.
     pub random_choice_groups: Vec<RandomChoiceGroup>,
 }
@@ -258,18 +243,7 @@ pub fn compile_clip(
         // index を整理する。
         // Drop deletion targets and prune matching index sets so remaining
         // indices stay consistent.
-        let mut old_to_new: Vec<Option<usize>> = Vec::with_capacity(events.len());
-        let mut new_idx: usize = 0;
-        for keep in &kept_indices {
-            if *keep {
-                old_to_new.push(Some(new_idx));
-                new_idx += 1;
-            } else {
-                old_to_new.push(None);
-            }
-        }
-        let mut keep_iter = kept_indices.iter();
-        events.retain(|_| *keep_iter.next().unwrap());
+        let old_to_new = retain_events(&mut events, |i, _| kept_indices[i]);
         for group in drum_mask_groups.iter_mut() {
             group.event_indices = group
                 .event_indices
@@ -278,16 +252,7 @@ pub fn compile_clip(
                 .collect();
         }
         drum_mask_groups.retain(|g| !g.event_indices.is_empty());
-        for group in random_choice_groups.iter_mut() {
-            for cand in group.candidates.iter_mut() {
-                *cand = cand
-                    .iter()
-                    .filter_map(|i| old_to_new.get(*i).copied().flatten())
-                    .collect();
-            }
-            group.candidates.retain(|c| !c.is_empty());
-        }
-        random_choice_groups.retain(|g| g.candidates.len() >= 2);
+        remap_event_indices(&mut random_choice_groups, |i| old_to_new[i]);
         max_ticks
     } else {
         // bars 未指定: 各ラインの論理終了 tick（音価ベース）の最大値を採用する。
@@ -327,14 +292,8 @@ pub fn compile_clip(
         }
         group.event_indices.sort_unstable();
     }
-    for group in random_choice_groups.iter_mut() {
-        for cand in group.candidates.iter_mut() {
-            for idx in cand.iter_mut() {
-                *idx = old_to_sorted[*idx];
-            }
-            cand.sort_unstable();
-        }
-    }
+    remap_event_indices(&mut random_choice_groups, |i| Some(old_to_sorted[i]));
+    link_groups(&mut random_choice_groups, total_ticks);
 
     Ok(CompiledClip {
         events: sorted_events,
@@ -343,6 +302,32 @@ pub fn compile_clip(
         drum_mask_groups,
         random_choice_groups,
     })
+}
+
+/// 条件に合うイベントだけを残す。
+/// Keep only the events that satisfy the predicate.
+///
+/// # Arguments
+/// * `events` - 対象のイベント列 / Events to filter in place
+/// * `keep` - 元の index とイベントを受け取り、残すなら `true` を返す
+///   / Receives the original index and the event; `true` keeps it
+///
+/// # Returns
+/// 元の index から新しい index への対応表。削除したイベントは `None`
+/// A table from original to new indices, with `None` for removed events
+fn retain_events(
+    events: &mut Vec<MidiEvent>,
+    keep: impl Fn(usize, &MidiEvent) -> bool,
+) -> Vec<Option<usize>> {
+    let mut old_to_new = Vec::with_capacity(events.len());
+    let mut kept = 0;
+    events.retain(|event| {
+        let keeps = keep(old_to_new.len(), event);
+        old_to_new.push(keeps.then_some(kept));
+        kept += usize::from(keeps);
+        keeps
+    });
+    old_to_new
 }
 
 /// ソート優先度: NoteOn(0) < CC(1) < NoteOff(2)
@@ -391,6 +376,7 @@ fn compile_pitched(
     // current_tick is threaded across all lines, producing a merged timeline.
     // At each layer boundary the tick and carry-over are reset to 0.
     let mut i = 0;
+    let mut layer = 0;
     while i < body.lines.len() {
         // レイヤー範囲を決定: i から次の is_layer_start まで
         // Find the layer range: from i to the next is_layer_start
@@ -405,11 +391,12 @@ fn compile_pitched(
 
         let offset = events.len();
         for mut group in layer_groups {
-            for cand in group.candidates.iter_mut() {
-                for idx in cand.iter_mut() {
+            for candidate in &mut group.candidates {
+                for idx in &mut candidate.event_indices {
                     *idx += offset;
                 }
             }
+            group.layer = layer;
             random_choice_groups.push(group);
         }
         events.extend(layer_events);
@@ -418,6 +405,7 @@ fn compile_pitched(
         }
 
         i = layer_end;
+        layer += 1;
     }
 
     // CCオートメーションのコンパイル
@@ -577,30 +565,19 @@ fn compile_elements(
                     let velocity = velocity_override.unwrap_or(velocity_normal);
 
                     if let Some(arp) = arpeggio {
-                        // --- アルペジオ展開 ---
-                        // Per-step duration: resolution > duration(明示) > carry-over
-                        let step_duration_value = match arp.resolution {
-                            Some(r) => {
-                                let resolved_step = carry.resolve_duration_only(Some(r), *dotted);
-                                resolved_step.duration
-                            }
-                            None => resolved.duration,
-                        };
-                        let step_ticks = clock.duration_to_ticks(step_duration_value, *dotted);
-                        let gate_ticks = apply_min_gate_off(step_ticks, gate_percent, clock);
-
-                        emit_arpeggio_cycle(
+                        emit_arpeggio(
                             &notes,
-                            arp.direction,
-                            step_ticks,
-                            gate_ticks,
+                            arp,
+                            clock.duration_to_ticks(resolved.duration, resolved.dotted),
+                            gate_percent,
+                            clock,
                             channel,
                             device,
                             current_tick,
                             events,
                             random_choice_groups,
                             velocity,
-                        );
+                        )?;
                     } else {
                         // --- 同時発音（既存挙動）---
                         let note_ticks =
@@ -652,49 +629,26 @@ fn compile_elements(
 
                 let gate_percent = resolve_gate_percent(articulation, gate_normal, gate_staccato);
                 let velocity = velocity_override.unwrap_or(velocity_normal);
+                let resolved = carry.resolve_duration_only(*duration, *dotted);
+                let note_ticks = clock.duration_to_ticks(resolved.duration, resolved.dotted);
 
                 if let Some(arp) = arpeggio {
-                    // --- アルペジオ展開 ---
-                    // Arpeggio expansion: chord tones are sequenced one at a time.
-
-                    // 1音あたりの音価を決定する。
-                    // resolution > duration(明示) > carry-over(前回 duration) の順で優先。
-                    //
-                    // Determine per-step duration: prefer arpeggio.resolution, then the
-                    // explicit chord duration, then the carry-over duration.
-                    let step_duration_value = match arp.resolution {
-                        Some(r) => {
-                            // resolution があれば carry-over も上書きする（次の要素にも引き継ぐため）
-                            // Update carry-over so subsequent elements inherit this value.
-                            let resolved = carry.resolve_duration_only(Some(r), *dotted);
-                            resolved.duration
-                        }
-                        None => {
-                            let resolved = carry.resolve_duration_only(*duration, *dotted);
-                            resolved.duration
-                        }
-                    };
-                    let step_ticks = clock.duration_to_ticks(step_duration_value, *dotted);
-                    let gate_ticks = apply_min_gate_off(step_ticks, gate_percent, clock);
-
-                    emit_arpeggio_cycle(
+                    emit_arpeggio(
                         &resolved_notes,
-                        arp.direction,
-                        step_ticks,
-                        gate_ticks,
+                        arp,
+                        note_ticks,
+                        gate_percent,
+                        clock,
                         channel,
                         device,
                         current_tick,
                         events,
                         random_choice_groups,
                         velocity,
-                    );
+                    )?;
                 } else {
                     // --- 同時発音（既存挙動）---
                     // Simultaneous chord (legacy behavior).
-                    let resolved = carry.resolve_duration_only(*duration, *dotted);
-
-                    let note_ticks = clock.duration_to_ticks(resolved.duration, resolved.dotted);
                     let gate_ticks = apply_min_gate_off(note_ticks, gate_percent, clock);
 
                     for &note in &resolved_notes {
@@ -789,14 +743,12 @@ fn compile_elements(
                     // Remove events added in this segment whose tick falls
                     // at or past the truncation target. Earlier-segment events
                     // and events still within the previous beat boundary stay.
-                    let mut i = pipe_anchor_event_count;
-                    while i < events.len() {
-                        if events[i].tick >= target_tick {
-                            events.remove(i);
-                        } else {
-                            i += 1;
-                        }
-                    }
+                    truncate_segment(
+                        events,
+                        random_choice_groups,
+                        pipe_anchor_event_count,
+                        target_tick,
+                    );
                     *current_tick = target_tick;
                 }
                 // 次のセグメントのために anchor を更新。
@@ -810,135 +762,130 @@ fn compile_elements(
     Ok(())
 }
 
-/// 1 サイクル分のアルペジオを `events` / `random_choice_groups` に書き出す共通ヘルパー。
+/// `|` の切り詰め。`first_event` 以降のイベントのうち、`target_tick` 以降のものを
+/// 削除し、random の抽選グループの index と終わりを合わせる。
 ///
-/// ChordBracket と ChordName の両者から呼び出される。`resolved_notes` は構成音の
-/// MIDI ノート番号列（記譜順）。`step_ticks` は1音あたりの長さ、`gate_ticks` は
-/// 1音あたりの NoteOn → NoteOff の長さ。`current_tick` は呼び出し前の発音開始
-/// 位置で、関数内で 1 サイクル分（= 構成音数 ステップ）だけ進められる。
+/// Truncate a segment for `|`: remove events from `first_event` on that fall at or
+/// past `target_tick`, and keep the random-choice groups consistent.
 ///
-/// Shared arpeggio emitter used by both ChordBracket and ChordName.
-/// `resolved_notes` are the chord tones in notation order. `step_ticks` is the
-/// per-step length, `gate_ticks` the per-step NoteOn→NoteOff distance.
-/// `current_tick` is advanced by one full cycle (notes.len() steps).
+/// # Arguments
+/// * `events` - イベント列 / Events
+/// * `random_choice_groups` - `events` を参照するグループ / Groups referring to `events`
+/// * `first_event` - セグメントの最初のイベントの index / Index of the segment's first event
+/// * `target_tick` - 切り詰め先の拍境界 / Beat boundary to truncate to
+fn truncate_segment(
+    events: &mut Vec<MidiEvent>,
+    random_choice_groups: &mut Vec<RandomChoiceGroup>,
+    first_event: usize,
+    target_tick: u64,
+) {
+    for group in random_choice_groups.iter_mut() {
+        let in_segment = group
+            .candidates
+            .iter()
+            .flat_map(|c| &c.event_indices)
+            .all(|&i| i >= first_event);
+        if in_segment {
+            group.end_tick = group.end_tick.min(target_tick);
+        }
+    }
+    let old_to_new = retain_events(events, |i, e| i < first_event || e.tick < target_tick);
+    remap_event_indices(random_choice_groups, |i| old_to_new[i]);
+}
+
+/// アルペジオを、和音の長さが埋まるまで `events` に書き出す。
+///
+/// ChordBracket と ChordName の両方から使う。`random` は各ステップに全候補を重ねて
+/// 書き出し、どれを鳴らすかは再生時に `random_choice_groups` で抽選する。
+///
+/// Write an arpeggio to `events` until the chord's length is filled. Shared by
+/// ChordBracket and ChordName. For `random`, every candidate is written at each
+/// step and the player draws one through `random_choice_groups`.
+///
+/// # Arguments
+/// * `notes` - 構成音の MIDI ノート番号 / MIDI note numbers of the chord
+/// * `arp` - アルペジオ設定 / Arpeggio settings
+/// * `total_ticks` - 和音の長さ / Length of the chord
+/// * `gate_percent` - 1音ごとのゲート比率 / Gate percentage of each step
+/// * `current_tick` - 開始位置。`total_ticks` だけ進める / Start, advanced by `total_ticks`
+///
+/// # Errors
+/// 1音の長さが短すぎて 0 tick になる場合、`EngineError::CompileError`
+/// `EngineError::CompileError` when a step is too short to be one tick long
 #[allow(clippy::too_many_arguments)]
-fn emit_arpeggio_cycle(
-    resolved_notes: &[u8],
-    direction: ArpeggioDirection,
-    step_ticks: u64,
-    gate_ticks: u64,
+fn emit_arpeggio(
+    notes: &[u8],
+    arp: &Arpeggio,
+    total_ticks: u64,
+    gate_percent: u8,
+    clock: &Clock,
     channel: MidiChannel,
     device: &str,
     current_tick: &mut u64,
     events: &mut Vec<MidiEvent>,
     random_choice_groups: &mut Vec<RandomChoiceGroup>,
     velocity: u8,
-) {
-    if resolved_notes.is_empty() {
-        return;
-    }
+) -> Result<(), EngineError> {
+    let step_ticks = clock.duration_to_ticks(arp.step, arp.step_dotted);
+    let steps = plan_steps(total_ticks, step_ticks).ok_or_else(|| {
+        EngineError::CompileError(format!("arp の音価 {} は短すぎます", arp.step))
+    })?;
+    let start = *current_tick;
+    *current_tick += total_ticks;
 
-    if direction == ArpeggioDirection::Random {
-        // Random: 各ステップに全候補ノートを重ねて emit し、ループ毎に
-        // 1 候補だけ残るよう RandomChoiceGroup を作る。
-        // For Random, lay all candidates per step; player keeps one per loop.
-        let step_count = resolved_notes.len();
-        for _ in 0..step_count {
-            let mut candidates: Vec<Vec<usize>> = Vec::with_capacity(resolved_notes.len());
-            for &note in resolved_notes {
-                let note_on_idx = events.len();
-                events.push(MidiEvent::new(
-                    *current_tick,
-                    MidiMessage::NoteOn {
-                        channel,
+    // 1 音を書き出し、NoteOn / NoteOff の index を返す。
+    // Write one note and return its NoteOn / NoteOff indices.
+    let mut emit_note = |note: u8, span: &StepSpan| -> Vec<usize> {
+        let on_tick = start + span.offset;
+        let off_tick = on_tick + apply_min_gate_off(span.len, gate_percent, clock);
+        let first = events.len();
+        events.push(MidiEvent::new(
+            on_tick,
+            MidiMessage::NoteOn {
+                channel,
+                note,
+                velocity,
+            },
+            device,
+        ));
+        events.push(MidiEvent::new(
+            off_tick,
+            MidiMessage::NoteOff {
+                channel,
+                note,
+                velocity: 0,
+            },
+            device,
+        ));
+        vec![first, first + 1]
+    };
+
+    let candidates = distinct_notes(notes);
+    // 候補が 1 音なら抽選の余地が無いので、普通に並べる。
+    // With a single candidate there is nothing to draw, so lay notes out plainly.
+    if arp.direction == ArpeggioDirection::Random && candidates.len() >= 2 {
+        for span in &steps {
+            random_choice_groups.push(RandomChoiceGroup {
+                candidates: candidates
+                    .iter()
+                    .map(|&note| RandomChoiceCandidate {
                         note,
-                        velocity,
-                    },
-                    device,
-                ));
-                let note_off_idx = events.len();
-                events.push(MidiEvent::new(
-                    *current_tick + gate_ticks,
-                    MidiMessage::NoteOff {
-                        channel,
-                        note,
-                        velocity: 0,
-                    },
-                    device,
-                ));
-                candidates.push(vec![note_on_idx, note_off_idx]);
-            }
-            if candidates.len() >= 2 {
-                random_choice_groups.push(RandomChoiceGroup { candidates });
-            }
-            *current_tick += step_ticks;
+                        event_indices: emit_note(note, span),
+                    })
+                    .collect(),
+                layer: 0,
+                start_tick: start + span.offset,
+                end_tick: start + span.offset + span.len,
+                predecessor: Predecessor::None,
+            });
         }
     } else {
-        let sequence = build_arpeggio_sequence(resolved_notes, direction);
-        for note in sequence {
-            events.push(MidiEvent::new(
-                *current_tick,
-                MidiMessage::NoteOn {
-                    channel,
-                    note,
-                    velocity,
-                },
-                device,
-            ));
-            events.push(MidiEvent::new(
-                *current_tick + gate_ticks,
-                MidiMessage::NoteOff {
-                    channel,
-                    note,
-                    velocity: 0,
-                },
-                device,
-            ));
-            *current_tick += step_ticks;
+        let cycle = arpeggio_cycle(notes, arp.direction);
+        for (&note, span) in cycle.iter().cycle().zip(&steps) {
+            emit_note(note, span);
         }
     }
-}
-
-/// アルペジオの方向に従って構成音を1サイクル分のシーケンスへ並べ替える。
-///
-/// - `Up`: 音高昇順
-/// - `Down`: 音高降順
-/// - `UpDown`: 音高昇順 → 降順の往復（両端は二度鳴らさない、ping-pong）
-/// - `Random`: 記譜順をそのまま返す（ループ毎の抽選は player 側で適用するため、
-///   ここでは候補列としての並びを保持する）
-///
-/// Reorder chord tones into one arpeggio cycle according to the direction.
-/// `Random` keeps notation order; per-loop randomization is performed in the player.
-fn build_arpeggio_sequence(notes: &[u8], direction: ArpeggioDirection) -> Vec<u8> {
-    if notes.is_empty() {
-        return Vec::new();
-    }
-    match direction {
-        ArpeggioDirection::Up => {
-            let mut sorted = notes.to_vec();
-            sorted.sort_unstable();
-            sorted
-        }
-        ArpeggioDirection::Down => {
-            let mut sorted = notes.to_vec();
-            sorted.sort_unstable_by(|a, b| b.cmp(a));
-            sorted
-        }
-        ArpeggioDirection::UpDown => {
-            let mut sorted = notes.to_vec();
-            sorted.sort_unstable();
-            // ping-pong: 末尾と先頭の重複を避けるため、降順側は端点を除いて連結
-            let len = sorted.len();
-            let mut sequence = sorted.clone();
-            if len >= 2 {
-                for &n in sorted[1..len.saturating_sub(1)].iter().rev() {
-                    sequence.push(n);
-                }
-            }
-            sequence
-        }
-        ArpeggioDirection::Random => notes.to_vec(),
-    }
+    Ok(())
 }
 
 /// アーティキュレーションからゲート比率を解決
@@ -3142,430 +3089,252 @@ mod tests {
         assert_eq!(notes, vec![48, 76, 67]);
     }
 
-    // --- ChordBracket アルペジオ テスト ---
+    // --- アルペジオ テスト ---
 
-    /// `arp(up, 16)` で構成音が音高昇順に16分音符間隔で発音されること。
-    /// `arp(up, 16)` should sequence chord tones in ascending pitch order at 16th-note intervals.
-    #[test]
-    fn chord_bracket_arpeggio_up_uses_resolution() {
-        use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
-        let registry = make_registry_with_bass();
-        let clock = Clock::new(120.0);
-        // [c:4 eb:4 g:4 bb:4]:1 arp(up, 16)
-        // 1音=16分音符=120ticks、4音 → 計480ticks、duration(:1)は無視されること
-        let clip = make_pitched_clip(
-            "test",
-            None,
-            vec![PitchedLine {
-                instrument: "bass".to_string(),
-                elements: vec![PitchedElement::ChordBracket {
-                    notes: vec![
-                        (NoteName::C, Some(4)),
-                        (NoteName::Eb, None),
-                        (NoteName::G, None),
-                        (NoteName::Bb, None),
-                    ],
-                    duration: Some(1),
-                    dotted: false,
-                    articulation: Articulation::Normal,
-                    arpeggio: Some(Arpeggio {
-                        direction: ArpeggioDirection::Up,
-                        resolution: Some(16),
-                    }),
-                    velocity: None,
-                }],
-                is_layer_start: true,
-            }],
-        );
-
-        let compiled = compile_clip(&clip, &clock, &registry).unwrap();
-        let note_ons: Vec<_> = compiled
-            .events
-            .iter()
-            .filter(|e| matches!(e.message, MidiMessage::NoteOn { .. }))
-            .collect();
-        // 4音が順次（同時ではなく）発音される
-        assert_eq!(note_ons.len(), 4);
-        let ticks: Vec<u64> = note_ons.iter().map(|e| e.tick).collect();
-        assert_eq!(ticks, vec![0, 120, 240, 360]);
-        let notes: Vec<u8> = note_ons
-            .iter()
-            .map(|e| match e.message {
-                MidiMessage::NoteOn { note, .. } => note,
-                _ => unreachable!(),
-            })
-            .collect();
-        // C4=60, Eb4=63, G4=67, Bb4=70 (昇順)
-        assert_eq!(notes, vec![60, 63, 67, 70]);
+    /// bass の行を DSL で書いてコンパイルする。
+    /// Compile a clip written as DSL text.
+    fn try_compile_dsl(clip: &str) -> Result<CompiledClip, EngineError> {
+        let (rest, clip) = crate::parser::clip::parse_clip(clip).unwrap();
+        assert_eq!(rest, "");
+        compile_clip(&clip, &Clock::new(120.0), &make_registry_with_bass())
     }
 
-    /// `arp(down, 16)` で構成音が音高降順に発音されること。
-    /// `arp(down, 16)` should sequence chord tones in descending pitch order.
-    #[test]
-    fn chord_bracket_arpeggio_down() {
-        use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
-        let registry = make_registry_with_bass();
-        let clock = Clock::new(120.0);
-        let clip = make_pitched_clip(
-            "test",
-            None,
-            vec![PitchedLine {
-                instrument: "bass".to_string(),
-                elements: vec![PitchedElement::ChordBracket {
-                    notes: vec![
-                        (NoteName::C, Some(4)),
-                        (NoteName::E, None),
-                        (NoteName::G, None),
-                    ],
-                    duration: Some(1),
-                    dotted: false,
-                    articulation: Articulation::Normal,
-                    arpeggio: Some(Arpeggio {
-                        direction: ArpeggioDirection::Down,
-                        resolution: Some(16),
-                    }),
-                    velocity: None,
-                }],
-                is_layer_start: true,
-            }],
-        );
+    /// bass の要素列だけを書いてコンパイルする。
+    /// Compile a clip from the elements of a single bass line.
+    fn compile_bass(elements: &str) -> CompiledClip {
+        try_compile_dsl(&format!("clip t {{\n bass {elements}\n}}")).unwrap()
+    }
 
-        let compiled = compile_clip(&clip, &clock, &registry).unwrap();
-        let notes: Vec<u8> = compiled
-            .events
+    /// NoteOn の (tick, note) を並べる。
+    /// List (tick, note) of every NoteOn.
+    fn note_ons(clip: &CompiledClip) -> Vec<(u64, u8)> {
+        clip.events
             .iter()
             .filter_map(|e| match e.message {
-                MidiMessage::NoteOn { note, .. } => Some(note),
+                MidiMessage::NoteOn { note, .. } => Some((e.tick, note)),
                 _ => None,
             })
-            .collect();
-        // G4=67, E4=64, C4=60 (降順)
-        assert_eq!(notes, vec![67, 64, 60]);
+            .collect()
     }
 
-    /// `arp(updown, 16)` は up→down の往復で、両端を二度鳴らさない（ping-pong）。
-    /// `arp(updown, 16)` ping-pongs without repeating the endpoints.
-    #[test]
-    fn chord_bracket_arpeggio_updown_pingpong() {
-        use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
-        let registry = make_registry_with_bass();
-        let clock = Clock::new(120.0);
-        // 3音 [c, e, g] の updown は c, e, g, e の 4 ステップ（c と g は端点なので二度鳴らさない）
-        let clip = make_pitched_clip(
-            "test",
-            None,
-            vec![PitchedLine {
-                instrument: "bass".to_string(),
-                elements: vec![PitchedElement::ChordBracket {
-                    notes: vec![
-                        (NoteName::C, Some(4)),
-                        (NoteName::E, None),
-                        (NoteName::G, None),
-                    ],
-                    duration: Some(1),
-                    dotted: false,
-                    articulation: Articulation::Normal,
-                    arpeggio: Some(Arpeggio {
-                        direction: ArpeggioDirection::UpDown,
-                        resolution: Some(16),
-                    }),
-                    velocity: None,
-                }],
-                is_layer_start: true,
-            }],
-        );
-
-        let compiled = compile_clip(&clip, &clock, &registry).unwrap();
-        let notes: Vec<u8> = compiled
-            .events
+    /// NoteOff の tick を並べる。
+    /// List the tick of every NoteOff.
+    fn note_off_ticks(clip: &CompiledClip) -> Vec<u64> {
+        clip.events
             .iter()
-            .filter_map(|e| match e.message {
-                MidiMessage::NoteOn { note, .. } => Some(note),
-                _ => None,
-            })
-            .collect();
-        // C4=60, E4=64, G4=67, E4=64
-        assert_eq!(notes, vec![60, 64, 67, 64]);
+            .filter(|e| matches!(e.message, MidiMessage::NoteOff { .. }))
+            .map(|e| e.tick)
+            .collect()
     }
 
-    /// resolution 省略時は和音 duration を1音あたりの長さとして採用する。
-    /// When resolution is omitted, the chord duration is used as the per-step length.
-    #[test]
-    fn chord_bracket_arpeggio_falls_back_to_duration() {
-        use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
-        let registry = make_registry_with_bass();
-        let clock = Clock::new(120.0);
-        // [c:4 e:4 g:4]:8 arp(up) → 各音=8分音符=240ticks
-        let clip = make_pitched_clip(
-            "test",
-            None,
-            vec![PitchedLine {
-                instrument: "bass".to_string(),
-                elements: vec![PitchedElement::ChordBracket {
-                    notes: vec![
-                        (NoteName::C, Some(4)),
-                        (NoteName::E, None),
-                        (NoteName::G, None),
-                    ],
-                    duration: Some(8),
-                    dotted: false,
-                    articulation: Articulation::Normal,
-                    arpeggio: Some(Arpeggio {
-                        direction: ArpeggioDirection::Up,
-                        resolution: None,
-                    }),
-                    velocity: None,
-                }],
-                is_layer_start: true,
-            }],
-        );
-
-        let compiled = compile_clip(&clip, &clock, &registry).unwrap();
-        let note_ons: Vec<_> = compiled
-            .events
+    /// 等間隔に並ぶ (tick, note) を作る。
+    /// Build evenly spaced (tick, note) pairs.
+    fn evenly(step: u64, notes: &[u8]) -> Vec<(u64, u8)> {
+        notes
             .iter()
-            .filter(|e| matches!(e.message, MidiMessage::NoteOn { .. }))
-            .collect();
-        let ticks: Vec<u64> = note_ons.iter().map(|e| e.tick).collect();
-        assert_eq!(ticks, vec![0, 240, 480]);
+            .enumerate()
+            .map(|(i, &n)| (i as u64 * step, n))
+            .collect()
     }
 
-    /// resolution / duration が共に明示指定無しでも carry-over された duration を採用。
-    /// (LSP では明示記述レベルで両方無しを警告として扱うが、コンパイラは carry-over を尊重する)
-    /// When both resolution and duration are unspecified, the compiler still
-    /// compiles using the carry-over duration. (LSP separately warns when the
-    /// source omits both — handled at the diagnostics layer.)
-    #[test]
-    fn chord_bracket_arpeggio_uses_carry_over_when_unspecified() {
-        use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
-        let registry = make_registry_with_bass();
-        let clock = Clock::new(120.0);
-        // 前のノートで duration=8 を確定させ、その後 ChordBracket は両方未指定 → 8 を引き継ぐ
-        let clip = make_pitched_clip(
-            "test",
-            None,
-            vec![PitchedLine {
-                instrument: "bass".to_string(),
-                elements: vec![
-                    single_note(NoteName::C, Some(3), Some(8), false),
-                    PitchedElement::ChordBracket {
-                        notes: vec![(NoteName::C, Some(4)), (NoteName::E, None)],
-                        duration: None,
-                        dotted: false,
-                        articulation: Articulation::Normal,
-                        arpeggio: Some(Arpeggio {
-                            direction: ArpeggioDirection::Up,
-                            resolution: None,
-                        }),
-                        velocity: None,
-                    },
-                ],
-                is_layer_start: true,
-            }],
-        );
-
-        let compiled = compile_clip(&clip, &clock, &registry).unwrap();
-        let note_ons: Vec<_> = compiled
-            .events
-            .iter()
-            .filter(|e| matches!(e.message, MidiMessage::NoteOn { .. }))
-            .collect();
-        // 1つ目: 単音 C3@tick0 (8分音符=240ticks)
-        // 2つ目以降: アルペジオ C4@240, E4@480 (各8分音符=240ticks)
-        assert_eq!(note_ons.len(), 3);
-        let ticks: Vec<u64> = note_ons.iter().map(|e| e.tick).collect();
-        assert_eq!(ticks, vec![0, 240, 480]);
-    }
-
-    /// `arp(random, ...)` は各ステップに全候補を重ねて emit し、
-    /// random_choice_groups を構成音数分作成する。
-    /// `arp(random, ...)` lays all candidates per step and emits one
-    /// random_choice_group per step.
-    #[test]
-    fn chord_bracket_arpeggio_random_emits_choice_groups() {
-        use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
-        let registry = make_registry_with_bass();
-        let clock = Clock::new(120.0);
-        // 3音 [c, e, g]:1 arp(random, 8) → 各ステップ=8分音符=240ticks
-        // ステップ数=3、各ステップに3候補 (NoteOn+NoteOff = 6 events) を重ねる
-        let clip = make_pitched_clip(
-            "test",
-            None,
-            vec![PitchedLine {
-                instrument: "bass".to_string(),
-                elements: vec![PitchedElement::ChordBracket {
-                    notes: vec![
-                        (NoteName::C, Some(4)),
-                        (NoteName::E, None),
-                        (NoteName::G, None),
-                    ],
-                    duration: Some(1),
-                    dotted: false,
-                    articulation: Articulation::Normal,
-                    arpeggio: Some(Arpeggio {
-                        direction: ArpeggioDirection::Random,
-                        resolution: Some(8),
-                    }),
-                    velocity: None,
-                }],
-                is_layer_start: true,
-            }],
-        );
-
-        let compiled = compile_clip(&clip, &clock, &registry).unwrap();
-        // 構成音 3 × ステップ数 3 = 9 NoteOn (ただし候補として並ぶ)
-        let note_ons: Vec<_> = compiled
-            .events
-            .iter()
-            .filter(|e| matches!(e.message, MidiMessage::NoteOn { .. }))
-            .collect();
-        assert_eq!(note_ons.len(), 9);
-        // 3 ステップそれぞれで group が 1 つ、各 group は 3 候補
-        assert_eq!(compiled.random_choice_groups.len(), 3);
-        for g in &compiled.random_choice_groups {
-            assert_eq!(g.candidates.len(), 3);
-            // 各候補は NoteOn/NoteOff の 2 件
-            for c in &g.candidates {
-                assert_eq!(c.len(), 2);
+    /// 全てのグループの候補が、正しいイベントの対を指していることを確かめる。
+    /// Assert that every candidate points at its own NoteOn / NoteOff pair.
+    fn assert_groups_point_at_their_notes(clip: &CompiledClip) {
+        for group in &clip.random_choice_groups {
+            for candidate in &group.candidates {
+                for &i in &candidate.event_indices {
+                    match clip.events[i].message {
+                        MidiMessage::NoteOn { note, .. } => {
+                            assert_eq!(
+                                (note, clip.events[i].tick),
+                                (candidate.note, group.start_tick)
+                            )
+                        }
+                        MidiMessage::NoteOff { note, .. } => assert_eq!(note, candidate.note),
+                        ref other => panic!("{other:?}"),
+                    }
+                }
             }
         }
     }
 
-    // --- ChordName + arp テスト ---
-
-    /// `cm:4:1 arp(up, 8)` でコード構成音 [C4, Eb4, G4] が昇順に8分音符間隔で発音される。
-    /// `cm:4:1 arp(up, 8)` should arpeggiate chord tones [C4, Eb4, G4] ascending.
+    /// 和音の長さが埋まるまでループする。角括弧とコード名は同じ結果になる。
+    /// Loops until the chord is filled, alike for bracket chords and chord names.
     #[test]
-    fn chord_name_arpeggio_up_uses_resolution() {
-        use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
-        let registry = make_registry_with_bass();
-        let clock = Clock::new(120.0);
-        let clip = make_pitched_clip(
-            "test",
-            None,
-            vec![PitchedLine {
-                instrument: "bass".to_string(),
-                elements: vec![PitchedElement::Note(
-                    NoteEvent::ChordName {
-                        root: NoteName::C,
-                        suffix: ChordSuffix::Min,
-                        octave: Some(4),
-                        duration: Some(1),
-                        dotted: false,
-                        arpeggio: Some(Arpeggio {
-                            direction: ArpeggioDirection::Up,
-                            resolution: Some(8),
-                        }),
-                    },
-                    Articulation::Normal,
-                    None,
-                )],
-                is_layer_start: true,
-            }],
-        );
-
-        let compiled = compile_clip(&clip, &clock, &registry).unwrap();
-        let note_ons: Vec<_> = compiled
-            .events
-            .iter()
-            .filter(|e| matches!(e.message, MidiMessage::NoteOn { .. }))
-            .collect();
-        // cm = [C4=60, Eb4=63, G4=67] が 8分音符=240ticks 間隔で発音される
-        assert_eq!(note_ons.len(), 3);
-        let ticks: Vec<u64> = note_ons.iter().map(|e| e.tick).collect();
-        assert_eq!(ticks, vec![0, 240, 480]);
-        let notes: Vec<u8> = note_ons
-            .iter()
-            .map(|e| match e.message {
-                MidiMessage::NoteOn { note, .. } => note,
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(notes, vec![60, 63, 67]);
-    }
-
-    /// `cm arp(random, 4)` で ChordName からも RandomChoiceGroup が生成されること。
-    /// `cm arp(random, 4)` should produce RandomChoiceGroups for chord tones.
-    #[test]
-    fn chord_name_arpeggio_random_emits_choice_groups() {
-        use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
-        let registry = make_registry_with_bass();
-        let clock = Clock::new(120.0);
-        let clip = make_pitched_clip(
-            "test",
-            None,
-            vec![PitchedLine {
-                instrument: "bass".to_string(),
-                elements: vec![PitchedElement::Note(
-                    NoteEvent::ChordName {
-                        root: NoteName::C,
-                        suffix: ChordSuffix::Min,
-                        octave: Some(4),
-                        duration: Some(1),
-                        dotted: false,
-                        arpeggio: Some(Arpeggio {
-                            direction: ArpeggioDirection::Random,
-                            resolution: Some(4),
-                        }),
-                    },
-                    Articulation::Normal,
-                    None,
-                )],
-                is_layer_start: true,
-            }],
-        );
-
-        let compiled = compile_clip(&clip, &clock, &registry).unwrap();
-        // cm = 3 構成音 → 3 ステップ × 各 3 候補（NoteOn+NoteOff）
-        assert_eq!(compiled.random_choice_groups.len(), 3);
-        for g in &compiled.random_choice_groups {
-            assert_eq!(g.candidates.len(), 3);
-            for c in &g.candidates {
-                assert_eq!(c.len(), 2);
+    fn arpeggio_loops_to_fill_chord_duration() {
+        for (direction, expected) in [
+            ("up", [60, 64, 67, 60, 64, 67, 60, 64]),
+            ("down", [67, 64, 60, 67, 64, 60, 67, 64]),
+            ("updown", [60, 64, 67, 64, 60, 64, 67, 64]),
+        ] {
+            for chord in ["[g:4 c e]:4", "cM:4:4"] {
+                let clip = compile_bass(&format!("{chord} arp({direction}:32)"));
+                assert_eq!(
+                    note_ons(&clip),
+                    evenly(60, &expected),
+                    "{chord} {direction}"
+                );
+                assert_eq!(clip.total_ticks, 480);
             }
         }
     }
 
-    /// `cm:4:8 arp(up)`（resolution 省略）は和音 duration を1音あたりの長さに採用する。
-    /// `cm:4:8 arp(up)` falls back to the chord duration as per-step length.
+    /// 巡回の途中でも和音の長さで打ち切り、次の和音は先頭の音から始める。
+    /// Cut off mid-cycle at the chord's end; the next chord starts afresh.
     #[test]
-    fn chord_name_arpeggio_falls_back_to_duration() {
-        use crate::ast::clip_arpeggio::{Arpeggio, ArpeggioDirection};
-        let registry = make_registry_with_bass();
-        let clock = Clock::new(120.0);
-        let clip = make_pitched_clip(
-            "test",
-            None,
-            vec![PitchedLine {
-                instrument: "bass".to_string(),
-                elements: vec![PitchedElement::Note(
-                    NoteEvent::ChordName {
-                        root: NoteName::C,
-                        suffix: ChordSuffix::Maj,
-                        octave: Some(4),
-                        duration: Some(8),
-                        dotted: false,
-                        arpeggio: Some(Arpeggio {
-                            direction: ArpeggioDirection::Up,
-                            resolution: None,
-                        }),
-                    },
-                    Articulation::Normal,
-                    None,
-                )],
-                is_layer_start: true,
-            }],
-        );
+    fn arpeggio_restarts_for_each_chord() {
+        let clip = compile_bass("cm7:4:4 arp(up:8) cm7:4:4 arp(up:8)");
+        assert_eq!(note_ons(&clip), evenly(240, &[60, 63, 60, 63]));
+    }
 
-        let compiled = compile_clip(&clip, &clock, &registry).unwrap();
-        let note_ons: Vec<_> = compiled
-            .events
-            .iter()
-            .filter(|e| matches!(e.message, MidiMessage::NoteOn { .. }))
-            .collect();
-        // C major = [C4, E4, G4]、各音=8分音符=240ticks
-        let ticks: Vec<u64> = note_ons.iter().map(|e| e.tick).collect();
-        assert_eq!(ticks, vec![0, 240, 480]);
+    /// 端数の最後の音は短くなり、ゲートも短くした長さから決まる。
+    /// A leftover last step is shortened, and its gate follows the shorter length.
+    #[test]
+    fn arpeggio_shortens_last_step() {
+        let clip = compile_bass("cM:4:4 arp(up:16.) d:4:4");
+        assert_eq!(note_ons(&clip), [(0, 60), (180, 64), (360, 67), (480, 62)]);
+        // 180 * 80% = 144、120 * 80% = 96
+        assert_eq!(note_off_ticks(&clip), [144, 324, 456, 864]);
+        let clip = compile_bass("cM:4:4 arp(up:1) d:4:4");
+        assert_eq!(note_ons(&clip), [(0, 60), (480, 62)]);
+    }
+
+    /// 引き継ぐ音価は和音側だけ。省略した和音も直前の音価で埋める。
+    /// Only the chord's duration carries over, and an omitted one uses it.
+    #[test]
+    fn arpeggio_step_does_not_carry_over() {
+        let clip = compile_bass("cM:4:2 arp(up:4) d [c e] arp(up:4)");
+        assert_eq!(
+            note_ons(&clip),
+            [(0, 60), (480, 64), (960, 62), (1920, 60), (2400, 64)]
+        );
+        assert_eq!(clip.total_ticks, 2880);
+    }
+
+    /// 和音側の付点は全体の長さだけに効く。
+    /// The chord's dot affects only the total length.
+    #[test]
+    fn arpeggio_chord_dot_extends_total_only() {
+        let clip = compile_bass("cM:4:4. arp(up:8)");
+        assert_eq!(note_ons(&clip), evenly(240, &[60, 64, 67]));
+        assert_eq!(clip.total_ticks, 720);
+    }
+
+    /// ゲートとベロシティの指定は各音に効く。
+    /// Gate and velocity modifiers apply to every step.
+    #[test]
+    fn arpeggio_applies_note_modifiers() {
+        let clip = compile_bass("cM:4:4g50v90 arp(up:8)");
+        assert_eq!(note_off_ticks(&clip), [120, 360]);
+        assert!(clip.events.iter().all(|e| match e.message {
+            MidiMessage::NoteOn { velocity, .. } => velocity == 90,
+            _ => true,
+        }));
+    }
+
+    /// 繰り返しの 2 周目以降も同じように展開される。
+    /// Every pass of a repetition expands alike.
+    #[test]
+    fn arpeggio_inside_repetition() {
+        let clip = compile_bass("((cM:4:4 arp(up:8))*2)*2");
+        assert_eq!(
+            note_ons(&clip),
+            evenly(240, &[60, 64, 60, 64, 60, 64, 60, 64])
+        );
+    }
+
+    /// 1音が 0 tick になる音価は、無限ループせずエラーになる。
+    /// A step of zero ticks is an error rather than an endless loop.
+    #[test]
+    fn arpeggio_with_too_short_step_is_error() {
+        let result = try_compile_dsl("clip t {\n bass cM:4:4 arp(up:4096)\n}");
+        assert!(matches!(result, Err(EngineError::CompileError(_))));
+    }
+
+    /// random は、和音の長さが埋まるまで 1 ステップに 1 グループを作る。
+    /// random creates one group per step until the chord is filled.
+    #[test]
+    fn random_arpeggio_makes_a_group_per_step() {
+        let clip = compile_bass("[c:4 e g c]:4 arp(random:16)");
+        assert_eq!(clip.random_choice_groups.len(), 4);
+        for (i, group) in clip.random_choice_groups.iter().enumerate() {
+            let notes: Vec<u8> = group.candidates.iter().map(|c| c.note).collect();
+            assert_eq!(notes, [60, 64, 67]);
+            assert_eq!(group.start_tick, i as u64 * 120);
+        }
+        assert_groups_point_at_their_notes(&clip);
+    }
+
+    /// 構成音が実質 1 種類なら、抽選せずそのまま鳴らす。
+    /// With one distinct note, it is played without any draw.
+    #[test]
+    fn random_arpeggio_with_single_note_has_no_group() {
+        let clip = compile_bass("[c:4 c]:4 arp(random:8)");
+        assert!(clip.random_choice_groups.is_empty());
+        assert_eq!(note_ons(&clip), evenly(240, &[60, 60]));
+    }
+
+    /// 隣の和音・繰り返しの継ぎ目・ループ境界はつながり、休符と別レイヤーは切れる。
+    /// Chords, repetition seams, and the loop boundary link; rests and layers do not.
+    #[test]
+    fn random_groups_link_between_chords() {
+        use Predecessor::{None, PreviousLoop, SameLoop};
+        let links = |clip: &CompiledClip| -> Vec<Predecessor> {
+            clip.random_choice_groups
+                .iter()
+                .map(|g| g.predecessor)
+                .collect()
+        };
+        for joined in [
+            "cM:4:4 arp(random:4) fM arp(random:4)",
+            "(cM:4:4 arp(random:4))*2",
+        ] {
+            assert_eq!(links(&compile_bass(joined)), [PreviousLoop(1), SameLoop(0)]);
+        }
+        assert_eq!(
+            links(&compile_bass("cM:4:4 arp(random:4) r cM arp(random:4) r")),
+            [None, None]
+        );
+        let layered = try_compile_dsl(
+            "clip t {\n bass cM:4:4 arp(random:4) r\n ---\n bass r:4 cM:4:4 arp(random:4)\n}",
+        )
+        .unwrap();
+        assert_eq!(links(&layered), [None, None]);
+        assert_groups_point_at_their_notes(&layered);
+    }
+
+    /// `|` で切り詰めても、グループは正しいイベントを指し続ける。
+    /// Groups keep pointing at the right events after `|` truncates them.
+    #[test]
+    fn random_groups_survive_pipe_truncation() {
+        let clip = compile_bass("cM:4:4. arp(random:16) | dM:4:4 arp(random:16)");
+        assert_eq!(clip.random_choice_groups.len(), 8);
+        assert_eq!(clip.total_ticks, 960);
+        assert_groups_point_at_their_notes(&clip);
+        assert_eq!(
+            clip.random_choice_groups[4].predecessor,
+            Predecessor::SameLoop(3)
+        );
+    }
+
+    /// bars を超えて切り捨てても、グループは正しいイベントを指し、末尾と先頭がつながる。
+    /// After truncation by bars, groups stay valid and the loop boundary links.
+    #[test]
+    fn random_groups_survive_bars_truncation() {
+        let clip =
+            try_compile_dsl("clip t [bars 1] {\n bass (cM:4:2 arp(random:8.))*3\n}").unwrap();
+        for group in &clip.random_choice_groups {
+            for candidate in &group.candidates {
+                assert!(candidate
+                    .event_indices
+                    .iter()
+                    .all(|&i| i < clip.events.len()));
+            }
+        }
+        assert!(matches!(
+            clip.random_choice_groups[0].predecessor,
+            Predecessor::PreviousLoop(_)
+        ));
     }
 
     // --- 最小Gate Off 5ms テスト ---

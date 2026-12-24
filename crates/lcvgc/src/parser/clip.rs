@@ -5,7 +5,7 @@ use crate::ast::clip_drum::DrumClipKeyword;
 use crate::ast::doc::{ExampleRender, SyntaxDoc};
 use crate::ast::TopLevelKeyword;
 use crate::parser::cell_normalize::{expand_bar_jump_cells, expand_pipe_cells, CellToken};
-use crate::parser::clip_arpeggio::parse_arpeggio;
+use crate::parser::clip_arpeggio::{parse_arpeggio, starts_with_arp_keyword};
 use crate::parser::clip_bar_jump::parse_bar_jump;
 use crate::parser::clip_cc::{parse_cc_step, parse_cc_target, parse_cc_time};
 use crate::parser::clip_drum::{
@@ -342,11 +342,7 @@ fn parse_chord_bracket(input: &str) -> IResult<&str, PitchedElement> {
     // アルペジオを確認
     // Check for arpeggio
     let (current, _) = ws(current)?;
-    let (current, arp) = if let Some((r, a)) = parse_arpeggio(current) {
-        (r, Some(a))
-    } else {
-        (current, None)
-    };
+    let (current, arp) = parse_arpeggio(current)?;
 
     Ok((
         current,
@@ -773,6 +769,7 @@ fn parse_one_pitched_element(input: &str) -> IResult<&str, Option<PitchedElement
     // リピート（ネスト対応。中身は後段で再帰的に再パースされる）
     // Repetition (nesting supported; content is re-parsed recursively later)
     if let Ok((r, rep)) = parse_repetition(input) {
+        validate_repetition_content(input, rep.content.len())?;
         return Ok((r, Some(PitchedElement::Repetition(rep))));
     }
 
@@ -780,6 +777,15 @@ fn parse_one_pitched_element(input: &str) -> IResult<&str, Option<PitchedElement
     if input.starts_with('[') {
         let (r, chord) = parse_chord_bracket(input)?;
         return Ok((r, Some(chord)));
+    }
+
+    // 和音に続かない `arp` を音名 `a` として読まない。
+    // Do not read an `arp` that follows no chord as the note `a`.
+    if starts_with_arp_keyword(input) {
+        return Err(nom::Err::Failure(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Verify,
+        )));
     }
 
     // ノートイベント（単音またはコード名）+ サフィックス + arp
@@ -794,7 +800,7 @@ fn parse_one_pitched_element(input: &str) -> IResult<&str, Option<PitchedElement
         // Attach a trailing `arp(...)` to ChordName. Single notes and rests
         // cannot carry an arpeggio; the parser just consumes the syntax.
         let (r, _) = ws(r)?;
-        if let Some((r2, arp)) = parse_arpeggio(r) {
+        if let (r2, Some(arp)) = parse_arpeggio(r)? {
             let note_with_arp = match note {
                 crate::ast::clip_note::NoteEvent::ChordName {
                     root,
@@ -822,6 +828,62 @@ fn parse_one_pitched_element(input: &str) -> IResult<&str, Option<PitchedElement
     Ok((input, None))
 }
 
+/// 繰り返しの中身を検証する。
+///
+/// 中身は文字列のまま保持され、展開時に改めてパースされる。検証しないと、旧記法の
+/// `arp(up, 16)` のような誤りが再生するまで分からない。
+///
+/// Validate the content of a repetition. The content is kept as text and parsed
+/// again on expansion, so without this check a mistake such as the old
+/// `arp(up, 16)` would stay hidden until playback.
+///
+/// # Arguments
+/// * `input` - `(` から始まる入力 / Input starting at `(`
+/// * `content_len` - 括弧の中身のバイト長 / Byte length of the content in parentheses
+///
+/// # Errors
+/// 中身に誤りがある場合、`input` の中でその位置を指す `nom::Err::Failure`
+/// `nom::Err::Failure` pointing at the mistake within `input`
+fn validate_repetition_content(
+    input: &str,
+    content_len: usize,
+) -> Result<(), nom::Err<nom::error::Error<&str>>> {
+    let content_end = 1 + content_len;
+    // 失敗位置は入力の残りの長さから求められるため、`)` より後ろも含めた残りに直す。
+    // Failure positions are derived from the remaining length, so extend the
+    // remainder past `)` to the end of the input.
+    parse_pitched_elements(&input[1..content_end])
+        .map(|_| ())
+        .map_err(|e| {
+            e.map(|e| nom::error::Error::new(&input[content_end - e.input.len()..], e.code))
+        })
+        .map_err(|e| match e {
+            nom::Err::Error(e) => nom::Err::Failure(e),
+            other => other,
+        })
+}
+
+/// 読めるところまでピッチド要素を並べて読む。
+/// Parse pitched elements for as long as they match.
+fn parse_pitched_elements(
+    content: &str,
+) -> Result<Vec<PitchedElement>, nom::Err<nom::error::Error<&str>>> {
+    let mut elements = Vec::new();
+    let mut current = content;
+    loop {
+        (current, _) = ws(current)?;
+        if current.is_empty() {
+            break;
+        }
+        let (rest, Some(element)) = parse_one_pitched_element(current)? else {
+            break;
+        };
+        elements.push(element);
+        current = rest;
+    }
+    Ok(elements)
+}
+
 /// 繰り返し content 文字列をピッチド要素列にパースする。
 /// Repetition の content（括弧の中身）を PitchedElement のリストに変換する。
 ///
@@ -832,27 +894,7 @@ fn parse_one_pitched_element(input: &str) -> IResult<&str, Option<PitchedElement
 /// Uses the same `parse_one_pitched_element` as the clip body, so arpeggios,
 /// nested repetitions, and all other elements are handled identically.
 pub fn parse_repetition_content(content: &str) -> Result<Vec<PitchedElement>, String> {
-    let mut elements = Vec::new();
-    let mut current = content;
-
-    loop {
-        let (r, _) = ws(current).map_err(|e| format!("{:?}", e))?;
-        current = r;
-
-        if current.is_empty() {
-            break;
-        }
-
-        match parse_one_pitched_element(current).map_err(|e| format!("{:?}", e))? {
-            (r, Some(el)) => {
-                elements.push(el);
-                current = r;
-            }
-            (_, None) => break,
-        }
-    }
-
-    Ok(elements)
+    parse_pitched_elements(content).map_err(|e| format!("{:?}", e))
 }
 
 /// この構文の説明と例文（文法チュートリアルの素材。`lsp::tutorial` が集める）
@@ -1073,13 +1115,13 @@ mod tests {
         }
     }
 
-    /// `cm arp(random, 4)` のような ChordName + arp が、ChordName.arpeggio に
+    /// `cm arp(random:4)` のような ChordName + arp が、ChordName.arpeggio に
     /// 正しく取り込まれることを検証する。
-    /// `cm arp(random, 4)` should be parsed with arpeggio attached to ChordName.
+    /// `cm arp(random:4)` should be parsed with arpeggio attached to ChordName.
     #[test]
     fn test_pitched_chord_name_with_arpeggio() {
         let input = r#"clip arp_clip [bars 1] {
-  bass cm arp(random, 4)
+  bass cm arp(random:4)
 }"#;
         let (rest, clip) = parse_clip(input).unwrap();
         assert_eq!(rest, "");
@@ -1104,7 +1146,7 @@ mod tests {
                             arp.direction,
                             crate::ast::clip_arpeggio::ArpeggioDirection::Random
                         );
-                        assert_eq!(arp.resolution, Some(4));
+                        assert_eq!((arp.step, arp.step_dotted), (4, false));
                     }
                     other => panic!("expected chord name, got {:?}", other),
                 }
@@ -1113,28 +1155,65 @@ mod tests {
         }
     }
 
-    /// 第2引数省略 `cm arp(up)` でも ChordName.arpeggio に取り込まれること。
-    /// `cm arp(up)` (no resolution) is also captured into ChordName.
-    #[test]
-    fn test_pitched_chord_name_with_arpeggio_no_resolution() {
-        let input = r#"clip arp_clip [bars 1] {
-  bass cm:4:8 arp(up)
-}"#;
-        let (rest, clip) = parse_clip(input).unwrap();
+    /// 本文の要素を取り出す。
+    /// Return the elements of the clip's only line.
+    fn first_line_elements(elements: &str) -> Vec<PitchedElement> {
+        let input = format!("clip t {{\n  bass {elements}\n}}");
+        let (rest, clip) = parse_clip(&input).unwrap();
         assert_eq!(rest, "");
-        match &clip.body {
-            ClipBody::Pitched(body) => match &body.lines[0].elements[0] {
-                PitchedElement::Note(NoteEvent::ChordName { arpeggio, .. }, _, _) => {
-                    let arp = arpeggio.expect("arpeggio should be Some");
-                    assert_eq!(
-                        arp.direction,
-                        crate::ast::clip_arpeggio::ArpeggioDirection::Up
-                    );
-                    assert_eq!(arp.resolution, None);
-                }
-                other => panic!("expected chord name, got {:?}", other),
-            },
+        match clip.body {
+            ClipBody::Pitched(body) => body.lines[0].elements.clone(),
             _ => panic!("expected pitched"),
+        }
+    }
+
+    /// 和音側の付点と arp 側の付点は別々に保持される。
+    /// The chord's dot and the step's dot are kept separately.
+    #[test]
+    fn chord_and_arpeggio_dots_are_independent() {
+        for (src, expected) in [
+            ("[c:4 e g]:4. arp(up:32)", (true, false)),
+            ("[c:4 e g]:4 arp(up:32.)", (false, true)),
+        ] {
+            match &first_line_elements(src)[..] {
+                [PitchedElement::ChordBracket {
+                    dotted,
+                    arpeggio: Some(arp),
+                    ..
+                }] => assert_eq!((*dotted, arp.step_dotted), expected),
+                other => panic!("{src}: {other:?}"),
+            }
+        }
+    }
+
+    /// arp の後の `a` は音名として読む。単音と休符に付いた arp は読み捨てる。
+    /// An `a` after arp is still a note; arp on a note or rest is discarded.
+    #[test]
+    fn arpeggio_does_not_swallow_following_notes() {
+        assert_eq!(first_line_elements("cm7:4:4 arp(up:16) a:3:8 a").len(), 3);
+        assert_eq!(
+            first_line_elements("c:4 arp(up:16) r:4 arp(up:16) d").len(),
+            3
+        );
+    }
+
+    /// 旧記法と音価の省略は、本文でも繰り返しの中でもエラーになり、`arp` を指す。
+    /// The old syntax and a missing step fail at `arp`, in repetitions too.
+    #[test]
+    fn invalid_arpeggio_fails_at_arp() {
+        for (elements, at) in [
+            ("cm7:4:4 arp(up, 16) c", "arp(up, 16) c\n}"),
+            ("[c:4 e]:4 arp(up)", "arp(up)\n}"),
+            ("cm7 arp (up)", "arp (up)\n}"),
+            ("(cm7:4:4 arp(up, 16))*2 c", "arp(up, 16))*2 c\n}"),
+            ("c ((cm7 arp(up) d)*2 e)*2", "arp(up) d)*2 e)*2\n}"),
+            ("(cm7 arp)*2", "arp)*2\n}"),
+        ] {
+            let input = format!("clip t {{\n  bass {elements}\n}}");
+            match parse_clip(&input) {
+                Err(nom::Err::Failure(e)) => assert_eq!(e.input, at, "{elements}"),
+                other => panic!("{elements}: {other:?}"),
+            }
         }
     }
 
@@ -1436,16 +1515,16 @@ mod tests {
     }
 
     /// 繰り返しグループ `(...)*N` の中身でも `arp(...)` が ChordName に保持される。
-    /// 以前は `parse_repetition_content` が arp を取りこぼし、`arp(random)` が
+    /// 以前は `parse_repetition_content` が arp を取りこぼし、`arp(random:8)` が
     /// 余計な A ノート + 休符に誤パースされていた（回帰防止）。
     ///
     /// `arp(...)` must survive inside a repetition group `(...)*N`. Previously
     /// `parse_repetition_content` dropped the arpeggio and mis-parsed
-    /// `arp(random)` into a stray A note plus a rest.
+    /// `arp(random:8)` into a stray A note plus a rest.
     #[test]
     fn repetition_content_preserves_arpeggio() {
         use crate::ast::clip_arpeggio::ArpeggioDirection;
-        let elems = parse_repetition_content("cm7:4:4 arp(random)").unwrap();
+        let elems = parse_repetition_content("cm7:4:4 arp(random:8)").unwrap();
         // ChordName ただ1要素（余計なノート/休符が混入しない）
         assert_eq!(
             elems.len(),
@@ -1476,8 +1555,8 @@ mod tests {
     #[test]
     fn repetition_content_supports_nested_group_with_arp() {
         use crate::ast::clip_arpeggio::ArpeggioDirection;
-        // 外側の中身 = `(cm7 arp(up))*2`
-        let outer = parse_repetition_content("(cm7 arp(up))*2").unwrap();
+        // 外側の中身 = `(cm7 arp(up:8))*2`
+        let outer = parse_repetition_content("(cm7 arp(up:8))*2").unwrap();
         assert_eq!(outer.len(), 1);
         let inner_content = match &outer[0] {
             PitchedElement::Repetition(rep) => {

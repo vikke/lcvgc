@@ -1,4 +1,5 @@
 use crate::engine::compiler::{CompiledClip, MidiEvent};
+use crate::engine::random_choice::draw_groups;
 use crate::midi::probability::should_trigger;
 use rand::Rng;
 use std::collections::{BTreeMap, HashSet};
@@ -75,6 +76,11 @@ pub struct ClipPlayer {
     /// iteration. Refreshed every loop boundary so each loop yields a
     /// fresh variation.
     masked_events: HashSet<usize>,
+    /// random アルペジオの抽選グループごとに、直近の周で選んだノート。次の周の先頭で
+    /// 同じ音程を続けないために保持する。
+    /// Notes drawn in the latest pass per random-choice group, kept so the next
+    /// pass does not start with the same pitch.
+    chosen_notes: Vec<Option<u8>>,
     /// `tick → そのtickで発火する event の clip.events 内 index 列` の索引。
     /// `events_at` を線形走査 (O(N)) から O(log N + k) に下げるための前計算結果。
     /// clip swap 時 (`replace_clip` → `advance` 内で take) に `rebuild_events_index`
@@ -99,6 +105,7 @@ impl ClipPlayer {
     /// roll an empty mask, which is a no-op.
     pub fn new(clip: CompiledClip, looping: bool) -> Self {
         let events_by_tick = build_events_by_tick(&clip);
+        let chosen_notes = vec![None; clip.random_choice_groups.len()];
         let mut player = Self {
             clip,
             pending_clip: None,
@@ -108,6 +115,7 @@ impl ClipPlayer {
             muted: false,
             paused: false,
             masked_events: HashSet::new(),
+            chosen_notes,
             events_by_tick,
         };
         player.reroll_masks(&mut rand::thread_rng());
@@ -119,6 +127,7 @@ impl ClipPlayer {
     #[cfg(test)]
     pub fn new_with_rng<R: Rng>(clip: CompiledClip, looping: bool, rng: &mut R) -> Self {
         let events_by_tick = build_events_by_tick(&clip);
+        let chosen_notes = vec![None; clip.random_choice_groups.len()];
         let mut player = Self {
             clip,
             pending_clip: None,
@@ -128,6 +137,7 @@ impl ClipPlayer {
             muted: false,
             paused: false,
             masked_events: HashSet::new(),
+            chosen_notes,
             events_by_tick,
         };
         player.reroll_masks(rng);
@@ -146,14 +156,15 @@ impl ClipPlayer {
     /// - `drum_mask_groups`: 各 group につき `should_trigger` を 1 回引き、外れた
     ///   group の event indices を全て mask する。
     /// - `random_choice_groups`: 各 group の候補から 1 つを選び、それ以外の候補に
-    ///   属する index を全て mask する。
+    ///   属する index を全て mask する。隣接する group では同じ音程を続けない。
     ///
     /// どちらも空ならば HashSet 1 つの clear のみで終了する。
     ///
     /// Rerolls drum probability masks and random-choice arpeggio selection,
     /// merging both results into `masked_events`. For each drum group rolls
     /// once and masks losing groups; for each random-choice group picks one
-    /// candidate and masks all others.
+    /// candidate and masks all others, never repeating a pitch between adjacent
+    /// groups.
     pub fn reroll_masks<R: Rng>(&mut self, rng: &mut R) {
         self.masked_events.clear();
         for group in &self.clip.drum_mask_groups {
@@ -163,20 +174,13 @@ impl ClipPlayer {
                 }
             }
         }
-        for group in &self.clip.random_choice_groups {
-            if group.candidates.is_empty() {
-                continue;
-            }
-            let chosen_idx = rng.gen_range(0..group.candidates.len());
-            for (i, cand) in group.candidates.iter().enumerate() {
-                if i == chosen_idx {
-                    continue;
-                }
-                for idx in cand {
-                    self.masked_events.insert(*idx);
-                }
-            }
-        }
+        let masked_events = &mut self.masked_events;
+        draw_groups(
+            &self.clip.random_choice_groups,
+            &mut self.chosen_notes,
+            rng,
+            |rejected| masked_events.extend(&rejected.event_indices),
+        );
     }
 
     /// このクリップをミュートする（`events_at` が空Vecを返すようになる）
@@ -308,6 +312,7 @@ impl ClipPlayer {
     pub fn commit_pending(&mut self) {
         if let Some(clip) = self.pending_clip.take() {
             self.clip = clip;
+            self.chosen_notes = vec![None; self.clip.random_choice_groups.len()];
             self.events_by_tick = build_events_by_tick(&self.clip);
             // 現在 tick を新 clip の小節頭に合わせる（位相原点を移動）
             // Anchor the origin to now so the new clip starts at its bar head.
@@ -1464,7 +1469,25 @@ mod tests {
 
     // --- random_choice_groups テスト ---
 
-    use crate::engine::compiler::RandomChoiceGroup;
+    use crate::engine::random_choice::{Predecessor, RandomChoiceCandidate, RandomChoiceGroup};
+
+    /// (note, event index) の候補を持つ、独立した抽選グループを作る。
+    /// Build an unlinked group from (note, event index) candidates.
+    fn random_group(candidates: &[(u8, usize)]) -> RandomChoiceGroup {
+        RandomChoiceGroup {
+            candidates: candidates
+                .iter()
+                .map(|&(note, index)| RandomChoiceCandidate {
+                    note,
+                    event_indices: vec![index],
+                })
+                .collect(),
+            layer: 0,
+            start_tick: 0,
+            end_tick: 0,
+            predecessor: Predecessor::None,
+        }
+    }
 
     /// random_choice_groups 付き clip を生成するテストヘルパー
     fn make_clip_with_random_groups(
@@ -1494,9 +1517,7 @@ mod tests {
         let clip = make_clip_with_random_groups(
             vec![(0, note_on(60)), (0, note_on(64))],
             480,
-            vec![RandomChoiceGroup {
-                candidates: vec![vec![0], vec![1]],
-            }],
+            vec![random_group(&[(60, 0), (64, 1)])],
         );
         let mut rng = StdRng::seed_from_u64(1);
         let player = ClipPlayer::new_with_rng(clip, true, &mut rng);
@@ -1525,9 +1546,7 @@ mod tests {
             events.push((tick, note_on(60)));
             let on_idx_b = events.len();
             events.push((tick, note_on(72)));
-            groups.push(RandomChoiceGroup {
-                candidates: vec![vec![on_idx_a], vec![on_idx_b]],
-            });
+            groups.push(random_group(&[(60, on_idx_a), (72, on_idx_b)]));
         }
         let clip = make_clip_with_random_groups(events, 480, groups);
         let mut rng = StdRng::seed_from_u64(7);
@@ -1561,9 +1580,7 @@ mod tests {
                 event_indices: vec![0],
                 probability: 0,
             }],
-            random_choice_groups: vec![RandomChoiceGroup {
-                candidates: vec![vec![1], vec![2]],
-            }],
+            random_choice_groups: vec![random_group(&[(60, 1), (64, 2)])],
         };
         let mut rng = StdRng::seed_from_u64(1);
         let player = ClipPlayer::new_with_rng(clip, true, &mut rng);
@@ -1571,5 +1588,42 @@ mod tests {
         // event 0 は必ず mask、random は 1 件だけ残るので mask は計 2 件
         assert_eq!(player.masked_event_indices().len(), 2);
         assert!(player.masked_event_indices().contains(&0));
+    }
+
+    /// 前の周の最後に鳴らした音程を、次の周の先頭で続けない。clip を差し替えても、
+    /// 新しい clip のグループ数に合わせて動き続ける。
+    /// The next pass never starts with the pitch that ended the previous one, and
+    /// a replaced clip with a different number of groups keeps working.
+    #[test]
+    fn random_choice_does_not_repeat_across_loop_and_swap() {
+        /// 1 tick に 1 音ずつ抽選する clip を作る。
+        /// Build a clip drawing one note per tick.
+        fn clip(steps: u64) -> CompiledClip {
+            let mut events = Vec::new();
+            let mut groups = Vec::new();
+            for tick in 0..steps {
+                let first = events.len();
+                events.extend([60, 64, 67].map(|n| (tick, note_on(n))));
+                let mut group = random_group(&[(60, first), (64, first + 1), (67, first + 2)]);
+                group.start_tick = tick;
+                group.end_tick = tick + 1;
+                groups.push(group);
+            }
+            crate::engine::random_choice::link_groups(&mut groups, steps);
+            make_clip_with_random_groups(events, steps, groups)
+        }
+        let mut player = ClipPlayer::new(clip(2), true);
+        for steps in [2, 5] {
+            player.replace_clip(clip(steps));
+            player.commit_pending();
+            let mut previous = None;
+            for _ in 0..500 {
+                let played = player.events_at(player.current_tick());
+                assert_eq!(played.len(), 1);
+                assert_ne!(Some(&played[0].message), previous.as_ref());
+                previous = Some(played[0].message);
+                player.advance(1);
+            }
+        }
     }
 }
