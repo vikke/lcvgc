@@ -1605,6 +1605,9 @@ play session main [loop]
 play session main [repeat 3]
 ```
 
+- A session name is required after `play session`. `play session` without a name and `play session [loop]` are syntax errors (so a scene named `session` cannot be played with `play`)
+- A name that merely starts with `session` is treated as a scene name. `play session_a` plays the scene `session_a`
+
 ### 10.3 Stop
 
 ```

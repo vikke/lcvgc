@@ -1605,6 +1605,9 @@ play session main [loop]
 play session main [repeat 3]
 ```
 
+- `play session` の後には session 名が必須。名前のない `play session` や `play session [loop]` は構文エラーになる（このため、`session` という名前の scene は `play` で再生できない）
+- `session` で始まるだけの名前は scene 名として扱う。`play session_a` は scene `session_a` を再生する
+
 ### 10.3 停止
 
 ```

@@ -3,6 +3,7 @@
 //! キーワードの綴りを `ast` の enum に一元化しても、受理する入力・拒否する入力・
 //! 失敗位置・読み残しが変わらないことを確かめる。期待値は一元化前の実装で得た実際の
 //! 結果であり、`stopfoo` のように望ましいとは言えない挙動も含めてそのまま記録する。
+//! ただし、`play session_a`（#119）のように後から意図して変えた挙動は、変更後の結果を記録する。
 //! `nom` の `ErrorKind` は本番コードが見ていないため固定しない。
 //!
 //! Tests pinning which DSL inputs are accepted or rejected.
@@ -10,8 +11,9 @@
 //! They ensure that moving the keyword spellings into the `ast` enums does not
 //! change accepted inputs, rejected inputs, failure positions, or the remaining
 //! input. Expected values are the actual results of the implementation before
-//! that move, including questionable ones such as `stopfoo`. The `ErrorKind` of
-//! `nom` is not pinned because no production code looks at it.
+//! that move, including questionable ones such as `stopfoo`. Behavior changed on
+//! purpose since then, such as `play session_a` (#119), is recorded as changed.
+//! The `ErrorKind` of `nom` is not pinned because no production code looks at it.
 
 use lcvgc::ast::clip::{ClipBody, ClipDef, PitchedElement};
 use lcvgc::ast::clip_note::NoteEvent;
@@ -431,8 +433,8 @@ fn toplevel_block_boundaries() {
     assert_cases(CASES, trace);
 }
 
-/// play の対象。`session` で始まる scene 名は再生できない。
-/// Targets of play. Scene names starting with `session` cannot be played.
+/// play の対象。`session` は語全体が一致したときだけ session の指定になり、名前が必須。
+/// Targets of play. Only the whole word `session` selects a session, and a name must follow.
 #[test]
 fn play_targets_and_repeat() {
     const CASES: &[Case] = &[
@@ -455,9 +457,40 @@ fn play_targets_and_repeat() {
         ),
         ("play session\nsong", &[r#"Error @"\nsong""#]),
         ("play session", &[r#"Error @"""#]),
-        ("play sessions", &[r#"Error @"s""#]),
-        ("play session_a", &[r#"Error @"_a""#]),
-        ("play sessionx y", &[r#"Error @"x y""#]),
+        ("play session ", &[r#"Error @"""#]),
+        ("play session [loop]", &[r#"Error @"[loop]""#]),
+        ("play session[loop]", &[r#"Error @"[loop]""#]),
+        (
+            "play sessions",
+            &[r#"Ok Play(PlayCommand { target: Scene("sessions"), repeat: Once }) rest="""#],
+        ),
+        (
+            "play session_a",
+            &[r#"Ok Play(PlayCommand { target: Scene("session_a"), repeat: Once }) rest="""#],
+        ),
+        (
+            "play session1",
+            &[r#"Ok Play(PlayCommand { target: Scene("session1"), repeat: Once }) rest="""#],
+        ),
+        (
+            "play my_session",
+            &[r#"Ok Play(PlayCommand { target: Scene("my_session"), repeat: Once }) rest="""#],
+        ),
+        (
+            "play sessionx y",
+            &[
+                r#"Ok Play(PlayCommand { target: Scene("sessionx"), repeat: Once }) rest=" y""#,
+                r#"Error @"y""#,
+            ],
+        ),
+        (
+            "play session_a [loop]",
+            &[r#"Ok Play(PlayCommand { target: Scene("session_a"), repeat: Loop }) rest="""#],
+        ),
+        (
+            "play session_a [repeat 2]",
+            &[r#"Ok Play(PlayCommand { target: Scene("session_a"), repeat: Count(2) }) rest="""#],
+        ),
         (
             "play session session",
             &[r#"Ok Play(PlayCommand { target: Session("session"), repeat: Once }) rest="""#],
@@ -1655,11 +1688,12 @@ fn diagnostic_messages() {
                 "0..13 device ブロックの構文エラー: 'devicefoo { }' 付近で解釈に失敗しました",
             ],
         ),
+        ("play session_a", &["blocks=1"]),
         (
-            "play session_a",
+            "play session [loop]",
             &[
                 "blocks=0",
-                "0..14 play ブロックの構文エラー: '_a' 付近で解釈に失敗しました",
+                "0..19 play ブロックの構文エラー: '[loop]' 付近で解釈に失敗しました",
             ],
         ),
         (
